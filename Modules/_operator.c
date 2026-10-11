@@ -1317,13 +1317,11 @@ attrgetter_type_new_impl(PyTypeObject *type, PyObject * const *attrs,
             return NULL;
         }
         Py_ssize_t item_len = PyUnicode_GET_LENGTH(item);
-        int kind = PyUnicode_KIND(item);
-        const void *data = PyUnicode_DATA(item);
 
         /* check whether the string is dotted */
         dot_count = 0;
         for (char_idx = 0; char_idx < item_len; ++char_idx) {
-            if (PyUnicode_READ(kind, data, char_idx) == '.')
+            if (PyUnicode_READ_CHAR(item, char_idx) == '.')
                 ++dot_count;
         }
 
@@ -1344,9 +1342,8 @@ attrgetter_type_new_impl(PyTypeObject *type, PyObject * const *attrs,
             }
 
             for (; dot_count > 0; --dot_count) {
-                while (PyUnicode_READ(kind, data, unibuff_till) != '.') {
-                    ++unibuff_till;
-                }
+                unibuff_till = PyUnicode_FindChar(item, '.', unibuff_from,
+                                                  item_len, 1);
                 attr_chain_item = PyUnicode_Substring(item,
                                       unibuff_from,
                                       unibuff_till);

@@ -352,18 +352,11 @@ _PyIncrementalNewlineDecoder_decode(PyObject *myself,
     output_len = PyUnicode_GET_LENGTH(output);
     if (self->pendingcr && (final || output_len > 0)) {
         /* Prefix output with CR */
-        int kind;
         PyObject *modified;
-        char *out;
 
-        modified = PyUnicode_New(output_len + 1,
-                                 PyUnicode_MAX_CHAR_VALUE(output));
+        modified = PyUnicode_Concat(_Py_LATIN1_CHR('\r'), output);
         if (modified == NULL)
             goto error;
-        kind = PyUnicode_KIND(modified);
-        out = PyUnicode_DATA(modified);
-        PyUnicode_WRITE(kind, out, 0, '\r');
-        memcpy(out + kind, PyUnicode_DATA(output), kind * output_len);
         Py_SETREF(output, modified);
         self->pendingcr = 0;
         output_len++;
@@ -393,9 +386,18 @@ _PyIncrementalNewlineDecoder_decode(PyObject *myself,
         int only_lf = 0;
         int kind;
 
-        in_str = PyUnicode_DATA(output);
-        len = PyUnicode_GET_LENGTH(output);
-        kind = PyUnicode_KIND(output);
+        /* '\r' and '\n' are single bytes in UTF-8 and do not occur in
+           multibyte sequences: scan the UTF-8 data as a 1-byte string. */
+        const char *utf8 = _PyUnicode_GetPrimaryUTF8(output, &len);
+        if (utf8 != NULL) {
+            in_str = utf8;
+            kind = PyUnicode_1BYTE_KIND;
+        }
+        else {
+            in_str = PyUnicode_DATA(output);
+            len = PyUnicode_GET_LENGTH(output);
+            kind = PyUnicode_KIND(output);
+        }
 
         if (len == 0)
             return output;
@@ -466,8 +468,6 @@ _PyIncrementalNewlineDecoder_decode(PyObject *myself,
         }
         else {
             void *translated;
-            int kind = PyUnicode_KIND(output);
-            const void *in_str = PyUnicode_DATA(output);
             Py_ssize_t in, out;
             /* XXX: Previous in-place translation here is disabled as
                resizing is not possible anymore */
@@ -506,7 +506,12 @@ _PyIncrementalNewlineDecoder_decode(PyObject *myself,
                 PyUnicode_WRITE(kind, translated, out++, c);
             }
             Py_DECREF(output);
-            output = PyUnicode_FromKindAndData(kind, translated, out);
+            if (utf8 != NULL) {
+                output = PyUnicode_DecodeUTF8(translated, out, "surrogatepass");
+            }
+            else {
+                output = PyUnicode_FromKindAndData(kind, translated, out);
+            }
             PyMem_Free(translated);
             if (!output)
                 return NULL;
@@ -2343,6 +2348,8 @@ _textiowrapper_readline(textio *self, Py_ssize_t limit)
 {
     PyObject *line = NULL, *chunks = NULL, *remaining = NULL;
     Py_ssize_t start, endpos, chunked, offset_to_buffer;
+    /* UTF-8 offsets of the line, if known without a conversion. */
+    Py_ssize_t byte_start = 0, byte_end = -1;
     int res;
 
     CHECK_CLOSED(self);
@@ -2397,20 +2404,58 @@ _textiowrapper_readline(textio *self, Py_ssize_t limit)
                 goto error;
         }
 
-        ptr = PyUnicode_DATA(line);
         line_len = PyUnicode_GET_LENGTH(line);
-        kind = PyUnicode_KIND(line);
+        Py_ssize_t size, offset;
+        const char *utf8 = _PyUnicode_GetPrimaryUTF8(line, &size);
+        if (utf8 != NULL) {
+            /* Line endings are ASCII: search the UTF-8 storage instead of
+               creating a fixed-width copy of the decoded text. */
+            ptr = utf8;
+            kind = PyUnicode_1BYTE_KIND;
+            offset = size == line_len
+                ? start : _PyUnicode_UTF8OffsetFromIndex(line, start);
+        }
+        else {
+            ptr = PyUnicode_DATA(line);
+            kind = PyUnicode_KIND(line);
+            size = line_len;
+            offset = start;
+        }
 
         endpos = _PyIO_find_line_ending(
             self->readtranslate, self->readuniversal, self->readnl,
             kind,
-            ptr + kind * start,
-            ptr + kind * line_len,
+            ptr + kind * offset,
+            ptr + kind * size,
             &consumed);
+        if (utf8 != NULL && size != line_len) {
+            /* Convert the number of bytes into a number of characters:
+               count the characters of a short line, use the position
+               index for a long one. */
+            Py_ssize_t *found = endpos >= 0 ? &endpos : &consumed;
+            if (endpos >= 0) {
+                byte_start = offset;
+                byte_end = offset + endpos;
+            }
+            if (*found <= 64) {
+                const char *p = utf8 + offset, *e = p + *found;
+                Py_ssize_t n = 0;
+                for (; p < e; p++) {
+                    n += (*p & 0xc0) != 0x80;
+                }
+                *found = n;
+            }
+            else {
+                *found = _PyUnicode_UTF8IndexFromOffset(line, offset + *found)
+                         - start;
+            }
+        }
         if (endpos >= 0) {
             endpos += start;
-            if (limit >= 0 && (endpos - start) + chunked >= limit)
+            if (limit >= 0 && (endpos - start) + chunked >= limit) {
                 endpos = start + limit - chunked;
+                byte_end = -1;
+            }
             break;
         }
 
@@ -2456,7 +2501,9 @@ _textiowrapper_readline(textio *self, Py_ssize_t limit)
         /* Our line ends in the current buffer */
         self->decoded_chars_used = endpos - offset_to_buffer;
         if (start > 0 || endpos < PyUnicode_GET_LENGTH(line)) {
-            PyObject *s = PyUnicode_Substring(line, start, endpos);
+            PyObject *s = byte_end >= 0
+                ? _PyUnicode_UTF8Slice(line, byte_start, byte_end)
+                : PyUnicode_Substring(line, start, endpos);
             Py_CLEAR(line);
             if (s == NULL)
                 goto error;
