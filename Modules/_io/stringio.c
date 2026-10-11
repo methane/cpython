@@ -2,7 +2,7 @@
 #include <stddef.h>               // offsetof()
 #include "pycore_critical_section.h"  // _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED()
 #include "pycore_object.h"
-#include "pycore_unicodeobject.h" // _PyUnicode_ResizeCompact()
+#include "pycore_unicodeobject.h" // _PyUnicode_FromValidatedUTF8()
 #include "_iomodule.h"
 
 /* Implementation note: the buffer is always at least one character longer
@@ -142,24 +142,35 @@ resize_buffer(stringio *self, size_t size)
     return -1;
 }
 
-/* Shrink the buffer of the writer to its contents, so that the following
+/* Replace the buffer of the writer by its contents, so that the following
    PyUnicodeWriter_Finish() has nothing to allocate and cannot fail.
    If this fails, the writer is unchanged. */
 static int
 shrink_writer(stringio *self)
 {
     _PyUnicodeWriter *writer = (_PyUnicodeWriter *)self->writer;
-    if (writer->readonly || writer->buffer == NULL
-        || writer->pos == 0 || writer->pos == writer->size)
-    {
+    if (writer->pos == 0) {
         return 0;
     }
-    PyObject *buffer = _PyUnicode_ResizeCompact(writer->buffer, writer->pos);
-    if (buffer == NULL) {
+    PyObject *result;
+    if (writer->readonly != NULL) {
+        assert(writer->pos == PyUnicode_GET_LENGTH(writer->readonly));
+        if (_PyUnicode_GetPrimaryUTF8(writer->readonly, NULL) != NULL) {
+            return 0;
+        }
+        result = _PyUnicode_Result(Py_NewRef(writer->readonly));
+    }
+    else {
+        result = _PyUnicode_FromValidatedUTF8(writer->utf8, writer->utf8_pos,
+                                              writer->pos);
+    }
+    if (result == NULL) {
         return -1;
     }
-    writer->buffer = NULL;
-    _PyUnicodeWriter_SetBuffer(writer, buffer);
+    PyMem_Free(writer->utf8);
+    writer->utf8 = NULL;
+    writer->utf8_size = 0;
+    Py_XSETREF(writer->readonly, result);
     return 0;
 }
 

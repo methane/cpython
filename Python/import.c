@@ -1300,29 +1300,28 @@ del_extensions_cache_value(void *raw)
     }
 }
 
-/* The key of the extensions cache: the raw content of two strings.
+/* The key of the extensions cache: the UTF-8 data of two strings.
 
-   The UTF-8 encoding is not used, because the strings can contain lone
-   surrogates, e.g. a file name undecodable in the filesystem encoding. */
+   It is encoded with the "surrogatepass" error handler, because the strings
+   can contain lone surrogates, e.g. a file name undecodable in the filesystem
+   encoding. */
 struct hashtable_key {
     size_t size;        /* the total size of the key */
-    unsigned char kind1;
-    unsigned char kind2;
-    Py_ssize_t len1;
-    /* followed by the raw content of both strings */
+    Py_ssize_t size1;   /* the size of the first string */
+    /* followed by the UTF-8 data of both strings */
 };
 
 static void *
 hashtable_key_from_2_strings(PyObject *str1, PyObject *str2)
 {
-    Py_ssize_t len1 = PyUnicode_GET_LENGTH(str1);
-    Py_ssize_t len2 = PyUnicode_GET_LENGTH(str2);
-    int kind1 = PyUnicode_KIND(str1);
-    int kind2 = PyUnicode_KIND(str2);
-    size_t size1 = (size_t)len1 * kind1;
-    size_t size2 = (size_t)len2 * kind2;
+    Py_ssize_t size1, size2;
+    const char *data1 = _PyUnicode_AsSurrogatepassUTF8(str1, &size1);
+    const char *data2 = _PyUnicode_AsSurrogatepassUTF8(str2, &size2);
+    if (data1 == NULL || data2 == NULL) {
+        return NULL;
+    }
 
-    assert(SIZE_MAX - sizeof(struct hashtable_key) - size1 > size2);
+    assert(SIZE_MAX - sizeof(struct hashtable_key) - size1 > (size_t)size2);
     size_t size = sizeof(struct hashtable_key) + size1 + size2;
 
     // XXX Use a buffer if it's a temp value (every case but "set").
@@ -1335,12 +1334,10 @@ hashtable_key_from_2_strings(PyObject *str1, PyObject *str2)
     /* Clear the padding: the key is hashed and compared as raw bytes. */
     memset(key, 0, sizeof(struct hashtable_key));
     key->size = size;
-    key->kind1 = (unsigned char)kind1;
-    key->kind2 = (unsigned char)kind2;
-    key->len1 = len1;
+    key->size1 = size1;
     char *data = (char *)(key + 1);
-    memcpy(data, PyUnicode_DATA(str1), size1);
-    memcpy(data + size1, PyUnicode_DATA(str2), size2);
+    memcpy(data, data1, size1);
+    memcpy(data + size1, data2, size2);
     return key;
 }
 

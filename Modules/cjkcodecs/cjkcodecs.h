@@ -163,11 +163,9 @@ get_module_state(PyObject *mod)
     do {                                                                   \
         Py_UCS4 _c1 = (c1);                                                \
         Py_UCS4 _c2 = (c2);                                                \
-        if (_PyUnicodeWriter_Prepare(writer, 2, Py_MAX(_c1, _c2)) < 0)     \
+        if (_PyUnicodeWriter_WriteCharInline(writer, _c1) < 0              \
+            || _PyUnicodeWriter_WriteCharInline(writer, _c2) < 0)          \
             return MBERR_EXCEPTION;                                        \
-        PyUnicode_WRITE(writer->kind, writer->data, writer->pos, _c1);     \
-        PyUnicode_WRITE(writer->kind, writer->data, writer->pos + 1, _c2); \
-        writer->pos += 2;                                                  \
     } while (0)
 
 #define OUTBYTEI(c, i)                     \

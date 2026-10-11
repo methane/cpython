@@ -19,9 +19,6 @@ extern "C" {
 
 
 extern int _PyUnicode_IsModifiable(PyObject *unicode);
-extern void _PyUnicodeWriter_InitWithBuffer(
-    _PyUnicodeWriter *writer,
-    PyObject *buffer);
 extern PyObject* _PyUnicode_Result(PyObject *unicode);
 extern int _PyUnicode_DecodeUTF8Writer(
     _PyUnicodeWriter *writer,
@@ -30,9 +27,6 @@ extern int _PyUnicode_DecodeUTF8Writer(
     _Py_error_handler error_handler,
     const char *errors,
     Py_ssize_t *consumed);
-extern PyObject* _PyUnicode_ResizeCompact(
-    PyObject *unicode,
-    Py_ssize_t length);
 extern PyObject* _PyUnicode_GetEmpty(void);
 PyAPI_FUNC(PyObject*) _PyUnicode_BinarySlice(PyObject *, PyObject *, PyObject *);
 PyAPI_FUNC(PyObject *) _PyUnicode_Repeat(PyObject *str, Py_ssize_t len);
@@ -118,90 +112,147 @@ _PyUnicode_UTF8(PyObject *op)
 static inline int _PyUnicode_HAS_UTF8_MEMORY(PyObject *op)
 {
     return (!PyUnicode_IS_COMPACT_ASCII(op)
+            && !_PyASCIIObject_CAST(op)->state.utf8_storage
             && _PyUnicode_UTF8(op) != NULL
             && _PyUnicode_UTF8(op) != PyUnicode_DATA(op));
 }
 
-#ifndef NDEBUG
+/* Internal UTF-8/surrogatepass storage and append operations.
+   GetPrimaryUTF8 accepts a NULL size pointer when the length is not needed. */
+PyAPI_FUNC(const char *) _PyUnicode_GetPrimaryUTF8(PyObject *, Py_ssize_t *);
+/* Return the UTF-8/surrogatepass data of any string.  It is valid as long as
+   the string.  An FSR-primary string is encoded once, and the result is
+   cached.  Return NULL with an exception set on error. */
+extern const char *_PyUnicode_AsSurrogatepassUTF8(PyObject *, Py_ssize_t *);
+/* Conversions between code point indexes and byte offsets of a string for
+   which _PyUnicode_AsSurrogatepassUTF8() succeeded.  They never use
+   the FSR, and cannot fail.  Byte offsets must be
+   code point boundaries.
+   Export for '_testinternalcapi' shared extension. */
+PyAPI_FUNC(Py_ssize_t) _PyUnicode_UTF8OffsetFromIndex(PyObject *str,
+                                                      Py_ssize_t index);
+PyAPI_FUNC(Py_ssize_t) _PyUnicode_UTF8IndexFromOffset(PyObject *str,
+                                                      Py_ssize_t offset);
+/* Return str[start:end], with start and end given as byte offsets. */
+PyAPI_FUNC(PyObject *) _PyUnicode_UTF8Slice(PyObject *str, Py_ssize_t start,
+                                            Py_ssize_t end);
+PyAPI_FUNC(int) _PyUnicodeWriter_WriteUTF8(_PyUnicodeWriter *, const char *,
+                                      Py_ssize_t, Py_ssize_t);
+/* Input is validated UTF-8/surrogatepass, with its code point count. */
+extern PyObject *_PyUnicode_FromValidatedUTF8(const char *, Py_ssize_t, Py_ssize_t);
+extern void _PyUnicodeWriter_Truncate(_PyUnicodeWriter *, Py_ssize_t);
+
+/* Reserve bytes for direct UTF-8 writes. The UTF8Data() write pointer remains
+   valid until the next prepare/append call. Advance commits complete code
+   points; for ASCII, size and length are equal. */
+PyAPI_FUNC(int) _PyUnicodeWriter_PrepareUTF8(_PyUnicodeWriter *, Py_ssize_t);
+extern int _PyUnicodeWriter_WriteFill(_PyUnicodeWriter *, Py_UCS4, Py_ssize_t);
+
+static inline char *
+_PyUnicodeWriter_UTF8Data(_PyUnicodeWriter *writer)
+{
+    assert(writer->readonly == NULL);
+    return writer->utf8 == NULL ? NULL : writer->utf8 + writer->utf8_pos;
+}
+
+static inline void
+_PyUnicodeWriter_AdvanceUTF8(_PyUnicodeWriter *writer,
+                            Py_ssize_t size, Py_ssize_t length)
+{
+    assert(writer->readonly == NULL);
+    assert(size >= length && length >= 0);
+    assert(size <= writer->utf8_size - writer->utf8_pos);
+    assert(length <= PY_SSIZE_T_MAX - writer->pos);
+    writer->utf8_pos += size;
+    writer->pos += length;
+}
+
+static inline unsigned char *
+_PyUnicode_WriteUTF8Char(unsigned char *p, Py_UCS4 ch)
+{
+    if (ch < 0x80) {
+        *p++ = ch;
+    }
+    else if (ch < 0x800) {
+        *p++ = 0xc0 | (ch >> 6);
+        *p++ = 0x80 | (ch & 63);
+    }
+    else if (ch < 0x10000) {
+        *p++ = 0xe0 | (ch >> 12);
+        *p++ = 0x80 | ((ch >> 6) & 63);
+        *p++ = 0x80 | (ch & 63);
+    }
+    else {
+        *p++ = 0xf0 | (ch >> 18);
+        *p++ = 0x80 | ((ch >> 12) & 63);
+        *p++ = 0x80 | ((ch >> 6) & 63);
+        *p++ = 0x80 | (ch & 63);
+    }
+    return p;
+}
+
+/* Decode one code point of validated UTF-8/surrogatepass data. */
+static inline Py_UCS4
+_PyUnicode_ReadUTF8Char(const unsigned char **ptr)
+{
+    const unsigned char *p = *ptr;
+    Py_UCS4 ch = *p++;
+    if (ch >= 0xf0) {
+        ch = ((ch & 7) << 18) | ((p[0] & 63) << 12) |
+             ((p[1] & 63) << 6) | (p[2] & 63);
+        p += 3;
+    }
+    else if (ch >= 0xe0) {
+        ch = ((ch & 15) << 12) | ((p[0] & 63) << 6) | (p[1] & 63);
+        p += 2;
+    }
+    else if (ch >= 0xc0) {
+        ch = ((ch & 31) << 6) | (*p++ & 63);
+    }
+    *ptr = p;
+    return ch;
+}
+
+/* _PyUnicode_Next() for loops: it reads the UTF-8 storage of compact strings
+   without a function call. */
 static inline int
-_PyUnicodeWriter_CanWrite(_PyUnicodeWriter *writer)
+_PyUnicode_NextInline(PyObject *str, Py_ssize_t *position, Py_UCS4 *ch)
 {
-    assert(!writer->readonly);
-
-    PyObject *buffer = writer->buffer;
-    assert(buffer != NULL);
-
-    // Code adapted from _PyUnicode_IsModifiable().
-    // Do not use _PyObject_IsUniquelyReferenced(): the caller can have its own
-    // lock to prevent a writer from being used by two threads at the same
-    // time.
-    assert(Py_REFCNT(buffer) == 1);
-    assert(PyUnstable_Unicode_GET_CACHED_HASH(buffer) == -1);
-    assert(!PyUnicode_CHECK_INTERNED(buffer));
-    assert(!_Py_IsImmortal(buffer));
-    assert(!_PyUnicode_HAS_UTF8_MEMORY(buffer));
+    const PyASCIIObject *ascii = _PyASCIIObject_CAST(str);
+    const unsigned char *data;
+    Py_ssize_t size;
+    if (PyUnicode_IS_COMPACT_ASCII(str)) {
+        data = (const unsigned char *)(ascii + 1);
+        size = ascii->length;
+    }
+    else if (ascii->state.compact && ascii->state.utf8_storage) {
+        const PyCompactUnicodeObject *u = _PyCompactUnicodeObject_CAST(str);
+        data = (const unsigned char *)(u + 1);
+        size = u->utf8_length;
+    }
+    else {
+        return _PyUnicode_Next(str, position, ch);
+    }
+    if (*position == size) {
+        return 0;
+    }
+    const unsigned char *p = data + *position;
+    *ch = _PyUnicode_ReadUTF8Char(&p);
+    *position = p - data;
     return 1;
-}
-#endif
-
-static inline void
-_PyUnicodeWriter_SetBuffer(_PyUnicodeWriter *writer, PyObject *buffer)
-{
-    assert(writer->pos <= PyUnicode_GET_LENGTH(buffer));
-
-    // Py_DECREF() the previous buffer (if any)
-    Py_XSETREF(writer->buffer, buffer);
-    writer->data = PyUnicode_DATA(buffer);
-    writer->kind = PyUnicode_KIND(buffer);
-    writer->maxchar = PyUnicode_MAX_CHAR_VALUE(buffer);
-    writer->size = PyUnicode_GET_LENGTH(buffer);
-    writer->readonly = 0;
-}
-
-static inline void
-_PyUnicodeWriter_SetReadOnly(_PyUnicodeWriter *writer, PyObject *obj,
-                             Py_ssize_t length)
-{
-    assert(writer->buffer == NULL);
-    assert(writer->pos == 0);
-    // Micro-optimization: pass length as a parameter, as it's usually known
-    // by the caller
-    assert(length == PyUnicode_GET_LENGTH(obj));
-
-    writer->buffer = obj;
-    writer->data = NULL;
-    /* Set kind and size to 0 to make sure that the next
-     * _PyUnicodeWriter_Prepare() call allocates a new buffer and copies
-     * characters. */
-    writer->kind = 0;
-    writer->maxchar = PyUnicode_MAX_CHAR_VALUE(obj);
-    writer->size = 0;
-    writer->pos = length;
-    writer->readonly = 1;
 }
 
 static inline int
 _PyUnicodeWriter_WriteCharInline(_PyUnicodeWriter *writer, Py_UCS4 ch)
 {
-    if (ch > writer->maxchar || 1 > (writer->size - writer->pos)) {
-        if (writer->buffer == NULL && ch <= 255) {
-            // If the first write is a Latin1 character, use the singleton
-            // as a read-only object
-            PyObject *obj = _Py_LATIN1_CHR(ch);
-            // Py_NewRef() is not needed on immortal object
-            _PyUnicodeWriter_SetReadOnly(writer, obj, 1);
-            return 0;
-        }
-
-        if (_PyUnicodeWriter_PrepareInternal(writer, 1, ch) == -1) {
-            return -1;
-        }
+    assert(ch <= _Py_MAX_UNICODE);
+    if (writer->readonly == NULL && writer->utf8_size - writer->utf8_pos >= 4) {
+        unsigned char *out = (unsigned char *)writer->utf8 + writer->utf8_pos;
+        writer->utf8_pos = (char *)_PyUnicode_WriteUTF8Char(out, ch) - writer->utf8;
+        writer->pos++;
+        return 0;
     }
-    assert(_PyUnicodeWriter_CanWrite(writer));
-
-    PyUnicode_WRITE(writer->kind, writer->data, writer->pos, ch);
-    writer->pos++;
-    return 0;
+    return _PyUnicodeWriter_WriteChar(writer, ch);
 }
 
 // Export for '_testcapi' shared extension
@@ -225,38 +276,11 @@ extern Py_ssize_t _PyUnicode_InternedSize_Immortal(void);
 PyAPI_FUNC(PyObject*) _PyUnicode_Copy(
     PyObject *unicode);
 
-/* Unsafe version of PyUnicode_Fill(): don't check arguments and so may crash
-   if parameters are invalid (e.g. if length is longer than the string). */
-extern void _PyUnicode_FastFill(
-    PyObject *unicode,
-    Py_ssize_t start,
-    Py_ssize_t length,
-    Py_UCS4 fill_char
-    );
-
-/* Unsafe version of PyUnicode_CopyCharacters(): don't check arguments and so
-   may crash if parameters are invalid (e.g. if the output string
-   is too short). */
-extern void _PyUnicode_FastCopyCharacters(
-    PyObject *to,
-    Py_ssize_t to_start,
-    PyObject *from,
-    Py_ssize_t from_start,
-    Py_ssize_t how_many
-    );
-
 /* Create a new string from a buffer of ASCII characters.
    WARNING: Don't check if the string contains any non-ASCII character. */
 extern PyObject* _PyUnicode_FromASCII(
     const char *buffer,
     Py_ssize_t size);
-
-/* Compute the maximum character of the substring unicode[start:end].
-   Return 127 for an empty string. */
-extern Py_UCS4 _PyUnicode_FindMaxChar (
-    PyObject *unicode,
-    Py_ssize_t start,
-    Py_ssize_t end);
 
 /* Maximum number of characters required for output of %jo or %jd or %p.
    We need at most ceil(log8(256)*sizeof(intmax_t)) digits,

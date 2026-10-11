@@ -170,17 +170,15 @@ has_starred(asdl_expr_seq *elts)
 static expr_ty
 parse_literal(PyObject *fmt, Py_ssize_t *ppos, PyArena *arena)
 {
-    const void *data = PyUnicode_DATA(fmt);
-    int kind = PyUnicode_KIND(fmt);
     Py_ssize_t size = PyUnicode_GET_LENGTH(fmt);
     Py_ssize_t start, pos;
     int has_percents = 0;
     start = pos = *ppos;
     while (pos < size) {
-        if (PyUnicode_READ(kind, data, pos) != '%') {
+        if (PyUnicode_READ_CHAR(fmt, pos) != '%') {
             pos++;
         }
-        else if (pos+1 < size && PyUnicode_READ(kind, data, pos+1) == '%') {
+        else if (pos+1 < size && PyUnicode_READ_CHAR(fmt, pos+1) == '%') {
             has_percents = 1;
             pos += 2;
         }
