@@ -12,7 +12,7 @@ import warnings
 import weakref
 from collections import UserList
 from test import support
-from test.support import os_helper, threading_helper
+from test.support import import_helper, os_helper, threading_helper
 from test.support.script_helper import assert_python_ok
 from .utils import CTestCase
 
@@ -778,6 +778,51 @@ class TextIOWrapperTest:
         txt.seek(0)
         self.assertEqual(txt.readlines(5), ["AA\n", "BB\n"])
 
+    def test_readline_non_ascii(self):
+        # Lines of 1 to 4 byte characters, read with different limits, chunk
+        # sizes and newline modes, mixed with read() and tell()/seek().
+        text = ("a\xe9\u20ac\U0001f600\n\xe9\xe9\r\n\n\u20ac\r"
+                "\U0001f600\U0001f600x\r\n\udc80y") * 3
+        data = text.encode("utf-8", "surrogatepass")
+        for newline in None, "", "\n", "\r", "\r\n":
+            decoded = text
+            if newline is None:
+                decoded = text.replace("\r\n", "\n").replace("\r", "\n")
+                seps = ("\n",)
+            elif newline == "":
+                seps = ("\r\n", "\r", "\n")
+            else:
+                seps = (newline,)
+            for chunk_size in 1, 2, 3, 5, 16, 1000:
+                for limit in -1, 0, 1, 2, 3, 5, 100:
+                    with self.subTest(newline=newline, chunk_size=chunk_size,
+                                      limit=limit):
+                        txt = self.TextIOWrapper(
+                            self.BytesIO(data), encoding="utf-8",
+                            errors="surrogatepass", newline=newline)
+                        txt._CHUNK_SIZE = chunk_size
+                        self.assertEqual(txt.read(1), decoded[:1])
+                        pos = 1
+                        while pos < len(decoded):
+                            ends = [decoded.find(sep, pos) + len(sep)
+                                    for sep in seps if sep in decoded[pos:]]
+                            end = min(ends, default=len(decoded))
+                            if decoded.startswith("\r\n", end - 1):
+                                end += newline == ""
+                            if limit >= 0:
+                                end = min(end, pos + limit)
+                            cookie = txt.tell()
+                            self.assertEqual(txt.readline(limit),
+                                             decoded[pos:end])
+                            if end == pos:
+                                break
+                            txt.seek(cookie)
+                            self.assertEqual(txt.readline(limit),
+                                             decoded[pos:end])
+                            pos = end
+                        else:
+                            self.assertEqual(txt.readline(limit), "")
+
     # read in amounts equal to TextIOWrapper._CHUNK_SIZE which is 128.
     def test_read_by_chunk(self):
         # make sure "\r\n" straddles 128 char boundary.
@@ -1456,6 +1501,22 @@ def _to_memoryview(buf):
 
 class CTextIOWrapperTest(TextIOWrapperTest, CTestCase):
     shutdown_error = "LookupError: unknown encoding: ascii"
+
+    @support.cpython_only
+    def test_readline_keeps_utf8(self):
+        # readline() searches the UTF-8 storage of the decoded text
+        # instead of creating a fixed-width copy of it.
+        _testcapi = import_helper.import_module('_testcapi')
+        line = "h\xe9llo \u20ac \U0001f600 " * 20 + "\n"
+        for newline in None, "", "\n":
+            with self.subTest(newline=newline):
+                txt = self.TextIOWrapper(self.BytesIO(line.encode()),
+                                         encoding="utf-8", newline=newline)
+                # The only line is the whole decoded chunk.
+                result = txt.readline()
+                self.assertEqual(result, line)
+                # Bit 0 is the fixed-width (FSR) cache.
+                self.assertFalse(_testcapi.unicode_cache_state(result) & 1)
 
     def test_write_newline_replace_returns_non_string(self):
         class Text(str):
