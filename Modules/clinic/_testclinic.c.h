@@ -930,7 +930,10 @@ int_converter(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
             PyUnicode_GET_LENGTH(args[2]));
         goto exit;
     }
-    c = PyUnicode_READ_CHAR(args[2], 0);
+    c = _PyUnicode_ReadCharNoAlloc(args[2], 0);
+    if ((Py_UCS4)c == (Py_UCS4)-1) {
+        goto exit;
+    }
 skip_optional:
     return_value = int_converter_impl(module, a, b, c);
 
@@ -5378,4 +5381,4 @@ exit:
 
     return return_value;
 }
-/*[clinic end generated code: output=2e36c6f796a4ca09 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=f41a9136752da4a4 input=a9049054013a1b77]*/

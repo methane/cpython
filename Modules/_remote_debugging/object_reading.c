@@ -70,6 +70,7 @@ read_py_str(
         set_exception_cause(unwinder, PyExc_RuntimeError, "Invalid string length in remote Unicode object");
         return NULL;
     }
+    Py_ssize_t full_len = len;
     if (len > max_len) {
         // gh-157788: a long name must not fail the whole read
         len = max_len;
@@ -83,12 +84,44 @@ read_py_str(
         unicode_obj,
         unwinder->debug_offsets.unicode_object.state);
 
-    if (!state.compact) {
-        PyErr_Format(PyExc_RuntimeError,
-                     "Cannot read non-compact Unicode object at 0x%lx", address);
-        set_exception_cause(unwinder, PyExc_RuntimeError,
-                            "Legacy (non-compact) Unicode objects are not supported");
-        return NULL;
+    if (state.utf8_storage && !state.fsr_primary) {
+        Py_ssize_t nbytes = GET_MEMBER(Py_ssize_t, unicode_obj,
+                                      offsetof(PyCompactUnicodeObject, utf8_length));
+        if (nbytes < full_len
+            || (full_len <= PY_SSIZE_T_MAX / 4 && nbytes > full_len * 4)) {
+            PyErr_SetString(PyExc_RuntimeError, "Invalid remote UTF-8 length");
+            return NULL;
+        }
+        if (len <= PY_SSIZE_T_MAX / 4) {
+            nbytes = Py_MIN(nbytes, len * 4);
+        }
+        char *buffer = PyMem_Malloc((size_t)nbytes + 1);
+        if (buffer == NULL) {
+            return PyErr_NoMemory();
+        }
+        res = _Py_RemoteDebug_PagedReadRemoteMemory(
+            &unwinder->handle,
+            state.compact
+                ? address + unwinder->debug_offsets.unicode_object.compactunicodeobject_size
+                : GET_MEMBER(uintptr_t, unicode_obj, offsetof(PyUnicodeObject, data.any)),
+            nbytes, buffer);
+        PyObject *result = NULL;
+        if (res >= 0) {
+            if (len < full_len) {
+                // Limit the decoded prefix by code points, including surrogates.
+                Py_ssize_t end = 0;
+                for (Py_ssize_t i = 0; i < len && end < nbytes; i++) {
+                    end++;
+                    while (end < nbytes && (buffer[end] & 0xc0) == 0x80) {
+                        end++;
+                    }
+                }
+                nbytes = end;
+            }
+            result = PyUnicode_DecodeUTF8(buffer, nbytes, "surrogatepass");
+        }
+        PyMem_Free(buffer);
+        return result;
     }
 
     int kind = (int)state.kind;
@@ -131,20 +164,30 @@ read_py_str(
         return NULL;
     }
 
-    // Reuse data already present in the header read; only round-trip for
-    // whatever spills past it.
-    size_t inline_avail = (header_size < SIZEOF_UNICODE_OBJ)
-        ? SIZEOF_UNICODE_OBJ - header_size
-        : 0;
-    size_t inline_bytes = nbytes < inline_avail ? nbytes : inline_avail;
-    if (inline_bytes > 0) {
-        memcpy(data, unicode_obj + header_size, inline_bytes);
+    uintptr_t remote_data;
+    size_t inline_bytes = 0;
+    if (!state.compact || state.fsr_primary) {
+        size_t offset = state.fsr_primary
+            ? offsetof(PyCompactUnicodeObject, fsr)
+            : offsetof(PyUnicodeObject, data.any);
+        remote_data = GET_MEMBER(uintptr_t, unicode_obj, offset);
+    }
+    else {
+        remote_data = address + header_size;
+        // Reuse data already present in the header read.
+        size_t inline_avail = (header_size < SIZEOF_UNICODE_OBJ)
+            ? SIZEOF_UNICODE_OBJ - header_size
+            : 0;
+        inline_bytes = nbytes < inline_avail ? nbytes : inline_avail;
+        if (inline_bytes > 0) {
+            memcpy(data, unicode_obj + header_size, inline_bytes);
+        }
     }
 
     if (nbytes > inline_bytes) {
         res = _Py_RemoteDebug_PagedReadRemoteMemory(
             &unwinder->handle,
-            address + header_size + inline_bytes,
+            remote_data + inline_bytes,
             nbytes - inline_bytes,
             data + inline_bytes);
         if (res < 0) {
