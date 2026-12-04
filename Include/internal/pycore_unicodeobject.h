@@ -23,6 +23,10 @@ extern void _PyUnicodeWriter_InitWithBuffer(
     _PyUnicodeWriter *writer,
     PyObject *buffer);
 extern PyObject* _PyUnicode_Result(PyObject *unicode);
+extern PyObject *_PyUnicode_DecodeByteArray(
+    PyByteArrayObject *self, const char *encoding, const char *errors);
+extern PyObject *_PyUnicode_DecodeUTF8Buffer(
+    const Py_buffer *view, const char *errors, Py_ssize_t *consumed);
 extern int _PyUnicode_DecodeUTF8Writer(
     _PyUnicodeWriter *writer,
     const char *s,

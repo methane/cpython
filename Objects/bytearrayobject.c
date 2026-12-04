@@ -10,6 +10,7 @@
 #include "pycore_strhex.h"        // _Py_strhex_with_sep()
 #include "pycore_long.h"          // _PyLong_FromUnsignedChar()
 #include "pycore_pyatomic_ft_wrappers.h"
+#include "pycore_unicodeobject.h" // _PyUnicode_DecodeByteArray()
 #include "bytesobject.h"
 
 /*[clinic input]
@@ -2630,8 +2631,7 @@ bytearray_decode_impl(PyByteArrayObject *self, const char *encoding,
        would re-acquire the critical section we already hold.  Increase
        exports to prevent the storage from changing during the decode. */
     self->ob_exports++;
-    PyObject *res = PyUnicode_Decode(PyByteArray_AS_STRING(self),
-                                     Py_SIZE(self), encoding, errors);
+    PyObject *res = _PyUnicode_DecodeByteArray(self, encoding, errors);
     self->ob_exports--;
     return res;
 }

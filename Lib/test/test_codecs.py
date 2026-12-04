@@ -1912,6 +1912,19 @@ class CodecsModuleTest(unittest.TestCase):
         self.assertEqual(codecs.decode(b'[\xff]', 'ascii', errors='ignore'),
                          '[]')
 
+    def test_utf8_decode_exported_buffer(self):
+        data = bytearray(b'x' + 'é日'.encode() + b'y')
+        with memoryview(data)[1:-2] as part, part.toreadonly() as readonly:
+            for view in (part, readonly):
+                self.assertEqual(codecs.utf_8_decode(view), ('é', 2))
+                with self.assertRaises(UnicodeDecodeError) as cm:
+                    str(view, 'utf-8')
+                self.assertEqual(cm.exception.object, bytes(view))
+                self.assertEqual(cm.exception.start, 2)
+            self.assertEqual(data.decode(), 'xé日y')
+            self.assertEqual(str(data, 'utf8'), 'xé日y')
+        data.clear()  # all temporary exports were released, including on error
+
     def test_encode(self):
         self.assertEqual(codecs.encode('\xe4\xf6\xfc', 'latin-1'),
                          b'\xe4\xf6\xfc')

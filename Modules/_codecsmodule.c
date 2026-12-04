@@ -284,9 +284,8 @@ _codecs_utf_8_decode_impl(PyObject *module, Py_buffer *data,
 /*[clinic end generated code: output=10f74dec8d9bb8bf input=ca06bc8a9c970e25]*/
 {
     Py_ssize_t consumed = data->len;
-    PyObject *decoded = PyUnicode_DecodeUTF8Stateful(data->buf, data->len,
-                                                     errors,
-                                                     final ? NULL : &consumed);
+    PyObject *decoded = _PyUnicode_DecodeUTF8Buffer(
+        data, errors, final ? NULL : &consumed);
     return codec_tuple(decoded, consumed);
 }
 

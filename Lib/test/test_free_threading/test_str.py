@@ -1,3 +1,4 @@
+import codecs
 import sys
 import threading
 import unittest
@@ -70,6 +71,26 @@ class TestStr(TestCase):
         writer.join()
         for reader in readers:
             reader.join()
+
+    def test_decode_unexported_bytearray(self):
+        size = 64 * 1024
+        a, b = b'a' * size, b'b' * size
+        data = bytearray(a)
+        expected = (a.decode(), b.decode())
+
+        def write():
+            for _ in range(100):
+                data[:] = b
+                data[:] = a
+
+        def read():
+            for _ in range(100):
+                self.assertIn(str(data, 'UTF-8'), expected)
+                text, consumed = codecs.utf_8_decode(data)
+                self.assertIn(text, expected)
+                self.assertEqual(consumed, size)
+
+        threading_helper.run_concurrently([write, read])
 
     def test_intern_unowned_string(self):
         # Test interning strings owned by various threads.

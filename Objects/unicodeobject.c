@@ -3464,6 +3464,11 @@ PyUnicode_FromObject(PyObject *obj)
     return NULL;
 }
 
+static PyObject *
+unicode_decode(const char *s, Py_ssize_t size, const char *encoding,
+               const char *errors, const Py_buffer *view,
+               PyByteArrayObject *locked_bytearray);
+
 PyObject *
 PyUnicode_FromEncodedObject(PyObject *obj,
                             const char *encoding,
@@ -3512,7 +3517,7 @@ PyUnicode_FromEncodedObject(PyObject *obj,
         _Py_RETURN_UNICODE_EMPTY();
     }
 
-    v = PyUnicode_Decode((char*) buffer.buf, buffer.len, encoding, errors);
+    v = unicode_decode(buffer.buf, buffer.len, encoding, errors, &buffer, NULL);
     PyBuffer_Release(&buffer);
     return v;
 }
@@ -3567,11 +3572,26 @@ _Py_normalize_encoding(const char *encoding,
     return 1;
 }
 
-PyObject *
-PyUnicode_Decode(const char *s,
-                 Py_ssize_t size,
-                 const char *encoding,
-                 const char *errors)
+#ifdef Py_GIL_DISABLED
+static PyObject *
+decode_utf8_copy(const char *s, Py_ssize_t size, const char *errors,
+                 Py_ssize_t *consumed)
+{
+    PyObject *bytes = PyBytes_FromStringAndSize(s, size);
+    if (bytes == NULL) {
+        return NULL;
+    }
+    PyObject *result = PyUnicode_DecodeUTF8Stateful(
+        PyBytes_AS_STRING(bytes), size, errors, consumed);
+    Py_DECREF(bytes);
+    return result;
+}
+#endif
+
+static PyObject *
+unicode_decode(const char *s, Py_ssize_t size, const char *encoding,
+               const char *errors, const Py_buffer *view,
+               PyByteArrayObject *locked_bytearray)
 {
     PyObject *buffer = NULL, *unicode;
     Py_buffer info;
@@ -3586,7 +3606,7 @@ PyUnicode_Decode(const char *s,
     }
 
     if (encoding == NULL) {
-        return PyUnicode_DecodeUTF8Stateful(s, size, errors, NULL);
+        goto utf8;
     }
 
     /* Shortcuts for common default encodings */
@@ -3602,7 +3622,7 @@ PyUnicode_Decode(const char *s,
             }
 
             if (lower[0] == '8' && lower[1] == 0) {
-                return PyUnicode_DecodeUTF8Stateful(s, size, errors, NULL);
+                goto utf8;
             }
             else if (lower[0] == '1' && lower[1] == '6' && lower[2] == 0) {
                 return PyUnicode_DecodeUTF16(s, size, errors, 0);
@@ -3655,6 +3675,34 @@ PyUnicode_Decode(const char *s,
   onError:
     Py_XDECREF(buffer);
     return NULL;
+
+  utf8:
+#ifdef Py_GIL_DISABLED
+    if (locked_bytearray != NULL && locked_bytearray->ob_exports > 1) {
+        return decode_utf8_copy(s, size, errors, NULL);
+    }
+    if (view != NULL) {
+        return _PyUnicode_DecodeUTF8Buffer(view, errors, NULL);
+    }
+#endif
+    return PyUnicode_DecodeUTF8Stateful(s, size, errors, NULL);
+}
+
+PyObject *
+PyUnicode_Decode(const char *s, Py_ssize_t size,
+                 const char *encoding, const char *errors)
+{
+    return unicode_decode(s, size, encoding, errors, NULL, NULL);
+}
+
+/* The caller holds the bytearray lock and has pinned its storage. */
+PyObject *
+_PyUnicode_DecodeByteArray(PyByteArrayObject *self,
+                           const char *encoding, const char *errors)
+{
+    _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED(self);
+    return unicode_decode(PyByteArray_AS_STRING(self), Py_SIZE(self),
+                          encoding, errors, NULL, self);
 }
 
 PyAPI_FUNC(PyObject *)
@@ -5477,6 +5525,39 @@ PyUnicode_DecodeUTF8Stateful(const char *s,
     return unicode_decode_utf8(s, size,
                                errors ? _Py_ERROR_UNKNOWN : _Py_ERROR_STRICT,
                                errors, consumed);
+}
+
+
+/* view is a contiguous export pinned by the caller until decoding ends. */
+PyObject *
+_PyUnicode_DecodeUTF8Buffer(const Py_buffer *view, const char *errors,
+                            Py_ssize_t *consumed)
+{
+#ifdef Py_GIL_DISABLED
+    PyObject *owner = view->obj;
+    if (owner != NULL && PyByteArray_Check(owner)) {
+        PyByteArrayObject *ba = (PyByteArrayObject *)owner;
+        PyCriticalSection cs;
+        PyCriticalSection_Begin(&cs, owner);
+        /* One export is ours. Check the pointer as a subclass can export
+           storage other than its own bytearray. */
+        if (ba->ob_exports == 1 && view->buf == PyByteArray_AS_STRING(ba)) {
+            PyObject *result = PyUnicode_DecodeUTF8Stateful(
+                view->buf, view->len, errors, consumed);
+            PyCriticalSection_End(&cs);
+            return result;
+        }
+        PyCriticalSection_End(&cs);
+    }
+    if (owner == NULL || !PyBytes_Check(owner) ||
+        view->buf != PyBytes_AS_STRING(owner))
+    {
+        /* A read-only view can still have a writable alias. Decode the
+           private copy so that every pass sees the same bytes. */
+        return decode_utf8_copy(view->buf, view->len, errors, consumed);
+    }
+#endif
+    return PyUnicode_DecodeUTF8Stateful(view->buf, view->len, errors, consumed);
 }
 
 
