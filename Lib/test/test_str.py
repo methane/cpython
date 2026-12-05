@@ -2002,8 +2002,10 @@ class StrTest(string_tests.StringLikeTest,
             self.assertRaises(UnicodeDecodeError,
                               (b'\xF4'+cb+b'\xBF\xBF').decode, 'utf-8')
 
+        # Report the first invalid continuation even if later bytes are invalid.
         for char, bad in (("α", b"\xc0\x80"), ("日", b"\xe0\x80\x80"),
-                          ("日", b"\xed\xa0\x80")):
+                          ("日", b"\xed\xa0\x80"), ("日", b"\xe0\x9f\xff"),
+                          ("🙂", b"\xf0\x8f\xffA"), ("🙂", b"\xf4\x90\xff\xff")):
             with self.subTest(bad=bad):
                 prefix = char.encode() * 17
                 with self.assertRaises(UnicodeDecodeError) as cm:

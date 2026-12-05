@@ -4932,6 +4932,9 @@ PyUnicode_DecodeUTF8(const char *s,
 #if !defined(_M_ARM64EC) && \
     ((defined(__x86_64__) && defined(__SSE2__)) || defined(_M_X64))
 # include <emmintrin.h>
+# ifdef __SSSE3__
+#  include <tmmintrin.h>
+# endif
 # define UTF8_USE_SSE2
 #endif
 

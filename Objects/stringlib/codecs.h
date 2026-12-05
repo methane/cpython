@@ -17,7 +17,6 @@
 #define STRINGLIB_UTF8_GROUPS_DEFINED
 
 #define UTF8_LANES16(x) (UINT64_C(0x0001000100010001) * (x))
-#define UTF8_LANES24(x) (UINT64_C(0x0000000001000001) * (x))
 #define UTF8_LANES32(x) (UINT64_C(0x0000000100000001) * (x))
 
 #if PY_LITTLE_ENDIAN
@@ -32,21 +31,39 @@ utf8_four_pairs(uint64_t v, int latin1)
     return (v & UTF8_LANES16(0xc0e0)) == UTF8_LANES16(0x80c0) &&
            (leads & UTF8_LANES16(0x20)) == UTF8_LANES16(0x20);
 }
-
-static inline int
-utf8_two_triples(uint64_t v)
-{
-    if ((v & UTF8_LANES24(0xc0c0f0)) != UTF8_LANES24(0x8080e0)) {
-        return 0;
-    }
-    /* Combine the low lead nibble and bit 5 of the second byte. Zero
-       denotes an overlong E0 sequence and 0x1d a surrogate. */
-    uint64_t key = (v & UTF8_LANES24(0x0f)) | ((v >> 9) & UTF8_LANES24(0x10));
-    uint64_t ok = (key + UTF8_LANES24(0x7f)) &
-                  ((key ^ UTF8_LANES24(0x1d)) + UTF8_LANES24(0x7f));
-    return (ok & UTF8_LANES24(0x80)) == UTF8_LANES24(0x80);
-}
 #endif  /* PY_LITTLE_ENDIAN */
+
+/* Combine the six-bit digits of one complete, validated character. */
+static inline Py_UCS4
+utf8_unpack_codepoint(uint32_t word, int four_bytes)
+{
+#if defined(UTF8_USE_SSE2) && defined(__SSSE3__)
+    uint32_t mask = four_bytes ? 0x3f3f3f07 : 0x003f3f0f;
+    __m128i digits = _mm_cvtsi32_si128((int)(word & mask));
+    /* abcd -> (64a+b, 64c+d); abc -> (64a+b, c). */
+    __m128i weights = _mm_set1_epi32(four_bytes ? 0x01400140 : 0x00010140);
+    __m128i pairs = _mm_maddubs_epi16(digits, weights);
+    weights = _mm_set1_epi32(four_bytes ? 0x00011000 : 0x00010040);
+    return (Py_UCS4)_mm_cvtsi128_si32(_mm_madd_epi16(pairs, weights));
+#else
+    /* Put the upper and lower 12-bit parts into separate 16-bit lanes. */
+    uint32_t pairs;
+    if (four_bytes) {
+        pairs = ((word << 6) & 0x0fc001c0) | ((word >> 8) & 0x003f003f);
+    }
+    else {
+        uint32_t low = ((word >> 2) & 0xfc0) | ((word >> 16) & 0x3f);
+        pairs = (word & 0x0f) | (low << 16);
+    }
+# ifdef UTF8_USE_SSE2
+    __m128i digits = _mm_cvtsi32_si128((int)pairs);
+    __m128i weights = _mm_setr_epi16(4096, 1, 0, 0, 0, 0, 0, 0);
+    return (Py_UCS4)_mm_cvtsi128_si32(_mm_madd_epi16(digits, weights));
+# else
+    return ((pairs & 0xfff) << 12) | (pairs >> 16);
+# endif
+#endif
+}
 #endif  /* STRINGLIB_UTF8_GROUPS_DEFINED */
 
 /* Widen four ASCII bytes to the destination character width. */
@@ -174,32 +191,9 @@ TryMultibyteRun:
                 continue;
             }
         }
-# if STRINGLIB_SIZEOF_CHAR >= 2
-        else if (ch < 0xF0) {
-            const char *run = s;
-            while (end - s >= 8) {
-                uint64_t v;
-                memcpy(&v, s, sizeof(v));
-                if (!utf8_two_triples(v)) {
-                    break;
-                }
-                uint64_t chars = ((v & UTF8_LANES24(0x0f)) << 12) |
-                                 ((v >> 2) & UTF8_LANES24(0xfc0)) |
-                                 ((v >> 16) & UTF8_LANES24(0x3f));
-                p[0] = (uint16_t)chars;
-                p[1] = (uint16_t)(chars >> 24);
-                p += 2;
-                s += 6;
-            }
-            if (s != run) {
-                continue;
-            }
-        }
-# endif
 #endif
 
-        /* After a partial ASCII word, decode one multibyte character before
-           looking for a run of characters of the same width. */
+        /* After a partial ASCII word, decode the next character directly. */
 DecodeNonASCII:
         if (ch < 0xE0) {
             /* \xC2\x80-\xDF\xBF -- 0080-07FF */
@@ -233,7 +227,7 @@ DecodeNonASCII:
 
         if (ch < 0xF0) {
             /* \xE0\xA0\x80-\xEF\xBF\xBF -- 0800-FFFF */
-            Py_UCS4 ch2, ch3;
+            Py_UCS4 ch2;
             if (end - s < 3) {
                 /* unexpected end of data: the caller will decide whether
                    it's an error or not */
@@ -242,35 +236,26 @@ DecodeNonASCII:
                 ch2 = (unsigned char)s[1];
                 if (!IS_CONTINUATION_BYTE(ch2) ||
                     (ch2 < 0xA0 ? ch == 0xE0 : ch == 0xED))
-                    /* for clarification see comments below */
                     goto InvalidContinuation1;
                 break;
             }
-            ch2 = (unsigned char)s[1];
-            ch3 = (unsigned char)s[2];
-            if (!IS_CONTINUATION_BYTE(ch2)) {
-                /* invalid continuation byte */
+            uint16_t tail;
+            memcpy(&tail, s + 1, sizeof(tail));
+            if (!PY_LITTLE_ENDIAN) {
+                tail = _Py_bswap16(tail);
+            }
+            /* E0 requires A0..BF and ED requires 80..9F. */
+            if ((ch == 0xe0 && !(tail & 0x20)) ||
+                (ch == 0xed && (tail & 0x20))) {
                 goto InvalidContinuation1;
             }
-            if (ch == 0xE0) {
-                if (ch2 < 0xA0)
-                    /* invalid sequence
-                       \xE0\x80\x80-\xE0\x9F\xBF -- fake 0000-0800 */
+            if ((tail & 0xc0c0) != 0x8080) {
+                if ((tail & 0xc0) != 0x80) {
                     goto InvalidContinuation1;
-            } else if (ch == 0xED && ch2 >= 0xA0) {
-                /* Decoding UTF-8 sequences in range \xED\xA0\x80-\xED\xBF\xBF
-                   will result in surrogates in range D800-DFFF. Surrogates are
-                   not valid UTF-8 so they are rejected.
-                   See https://www.unicode.org/versions/Unicode5.2.0/ch03.pdf
-                   (table 3-7) and http://www.rfc-editor.org/rfc/rfc3629.txt */
-                goto InvalidContinuation1;
-            }
-            if (!IS_CONTINUATION_BYTE(ch3)) {
-                /* invalid continuation byte */
+                }
                 goto InvalidContinuation2;
             }
-            ch = (ch << 12) + (ch2 << 6) + ch3 -
-                 ((0xE0 << 12) + (0x80 << 6) + 0x80);
+            ch = utf8_unpack_codepoint(ch | ((uint32_t)tail << 8), 0);
             assert ((ch > 0x07FF) && (ch <= 0xFFFF));
             s += 3;
             if (STRINGLIB_MAX_CHAR <= 0x07FF ||
@@ -283,7 +268,7 @@ DecodeNonASCII:
 
         if (ch < 0xF5) {
             /* \xF0\x90\x80\x80-\xF4\x8F\xBF\xBF -- 10000-10FFFF */
-            Py_UCS4 ch2, ch3, ch4;
+            Py_UCS4 ch2, ch3;
             if (end - s < 4) {
                 /* unexpected end of data: the caller will decide whether
                    it's an error or not */
@@ -292,7 +277,6 @@ DecodeNonASCII:
                 ch2 = (unsigned char)s[1];
                 if (!IS_CONTINUATION_BYTE(ch2) ||
                     (ch2 < 0x90 ? ch == 0xF0 : ch == 0xF4))
-                    /* for clarification see comments below */
                     goto InvalidContinuation1;
                 if (end - s < 3)
                     break;
@@ -301,33 +285,26 @@ DecodeNonASCII:
                     goto InvalidContinuation2;
                 break;
             }
-            ch2 = (unsigned char)s[1];
-            ch3 = (unsigned char)s[2];
-            ch4 = (unsigned char)s[3];
-            if (!IS_CONTINUATION_BYTE(ch2)) {
-                /* invalid continuation byte */
+            uint32_t word;
+            memcpy(&word, s, sizeof(word));
+            if (!PY_LITTLE_ENDIAN) {
+                word = _Py_bswap32(word);
+            }
+            /* F0 90 through F4 8F are the valid leading byte pairs. */
+            uint16_t prefix = _Py_bswap16((uint16_t)word);
+            if (prefix < 0xf090 || prefix > 0xf48f) {
                 goto InvalidContinuation1;
             }
-            if (ch == 0xF0) {
-                if (ch2 < 0x90)
-                    /* invalid sequence
-                       \xF0\x80\x80\x80-\xF0\x8F\xBF\xBF -- fake 0000-FFFF */
+            if ((word & 0xc0c0c000) != 0x80808000) {
+                if ((word & 0xc000) != 0x8000) {
                     goto InvalidContinuation1;
-            } else if (ch == 0xF4 && ch2 >= 0x90) {
-                /* invalid sequence
-                   \xF4\x90\x80\x80- -- 110000- overflow */
-                goto InvalidContinuation1;
-            }
-            if (!IS_CONTINUATION_BYTE(ch3)) {
-                /* invalid continuation byte */
-                goto InvalidContinuation2;
-            }
-            if (!IS_CONTINUATION_BYTE(ch4)) {
-                /* invalid continuation byte */
+                }
+                if ((word & 0xc00000) != 0x800000) {
+                    goto InvalidContinuation2;
+                }
                 goto InvalidContinuation3;
             }
-            ch = (ch << 18) + (ch2 << 12) + (ch3 << 6) + ch4 -
-                 ((0xF0 << 18) + (0x80 << 12) + (0x80 << 6) + 0x80);
+            ch = utf8_unpack_codepoint(word, 1);
             assert ((ch > 0xFFFF) && (ch <= 0x10FFFF));
             s += 4;
             if (STRINGLIB_MAX_CHAR <= 0xFFFF ||
