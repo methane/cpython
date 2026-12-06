@@ -838,6 +838,22 @@ class UTF8Test(ReadTest, unittest.TestCase):
     ill_formed_sequence_replace = "\ufffd" * 3
     BOM = b''
 
+    def test_encode_mixed_widths(self):
+        runs = (
+            ('\x00\x7f\x80\xbf\xc0\xff', '00 7f c280 c2bf c380 c3bf'),
+            ('\u0800\ud7ff\ue000\uffff', 'e0a080 ed9fbf ee8080 efbfbf'),
+            ('\U00010000\U0010ffff', 'f0908080 f48fbfbf'),
+            ('日🙂日', 'e697a5 f09f9982 e697a5'),
+        )
+        for run, hex_bytes in runs:
+            encoded = bytes.fromhex(hex_bytes)
+            for n in range(9):
+                with self.subTest(run=run, n=n):
+                    text = 'a' * n + run * 8 + 'b' * (8 - n)
+                    expected = (self.BOM + b'a' * n + encoded * 8
+                                + b'b' * (8 - n))
+                    self.assertEqual(text.encode(self.encoding), expected)
+
     def test_partial(self):
         self.check_partial(
             "\x00\xff\u07ff\u0800\uffff\U00010000",

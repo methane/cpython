@@ -251,8 +251,45 @@ InvalidContinuation3:
     goto Return;
 }
 
-#undef ASCII_CHAR_MASK
+#if STRINGLIB_MAX_CHAR == 0xff
+/* A padded UTF-8 encoding for each Latin-1 code point. */
+# define UTF8_PAIR(c) \
+    {(c) < 0x80 ? (c) : (0xc0 | ((c) >> 6)), 0x80 | ((c) & 0x3f)}
+# define UTF8_FOUR(c) \
+    UTF8_PAIR(c), UTF8_PAIR((c) + 1), UTF8_PAIR((c) + 2), UTF8_PAIR((c) + 3)
+# define UTF8_ROW(c) \
+    UTF8_FOUR(c), UTF8_FOUR((c) + 4), UTF8_FOUR((c) + 8), UTF8_FOUR((c) + 12)
+static const unsigned char STRINGLIB(utf8_pairs)[256][2] = {
+    UTF8_ROW(0x00), UTF8_ROW(0x10), UTF8_ROW(0x20), UTF8_ROW(0x30),
+    UTF8_ROW(0x40), UTF8_ROW(0x50), UTF8_ROW(0x60), UTF8_ROW(0x70),
+    UTF8_ROW(0x80), UTF8_ROW(0x90), UTF8_ROW(0xa0), UTF8_ROW(0xb0),
+    UTF8_ROW(0xc0), UTF8_ROW(0xd0), UTF8_ROW(0xe0), UTF8_ROW(0xf0),
+};
+# undef UTF8_PAIR
+# undef UTF8_FOUR
+# undef UTF8_ROW
+#endif
 
+#if STRINGLIB_SIZEOF_CHAR > 1
+static inline void
+STRINGLIB(utf8_write_three)(char *p, Py_UCS4 ch)
+{
+    p[0] = (char)(0xe0 | (ch >> 12));
+    p[1] = (char)(0x80 | ((ch >> 6) & 0x3f));
+    p[2] = (char)(0x80 | (ch & 0x3f));
+}
+#endif
+
+#if STRINGLIB_SIZEOF_CHAR == 4
+static inline void
+STRINGLIB(utf8_write_four)(char *p, Py_UCS4 ch)
+{
+    p[0] = (char)(0xf0 | (ch >> 18));
+    p[1] = (char)(0x80 | ((ch >> 12) & 0x3f));
+    p[2] = (char)(0x80 | ((ch >> 6) & 0x3f));
+    p[3] = (char)(0x80 | (ch & 0x3f));
+}
+#endif
 
 /* UTF-8 encoder specialized for a Unicode kind to avoid the slow
    PyUnicode_READ() macro. Delete some parts of the code depending on the kind:
@@ -294,8 +331,48 @@ STRINGLIB(utf8_encoder)(PyObject *unicode,
     /* next free byte in output buffer */
     char *p = PyBytesWriter_GetData(writer);
 
-    Py_ssize_t i;                /* index into data of next input character */
-    for (i = 0; i < size;) {
+    Py_ssize_t i = 0;
+#if STRINGLIB_MAX_CHAR == 0xff
+    for (; size - i >= SIZEOF_SIZE_T; i += SIZEOF_SIZE_T) {
+        size_t word;
+        memcpy(&word, data + i, sizeof(word));
+        if ((word & ASCII_CHAR_MASK) == 0) {
+            memcpy(p, &word, sizeof(word));
+            p += sizeof(word);
+        }
+        else {
+            for (int j = 0; j < SIZEOF_SIZE_T; j++) {
+                Py_UCS1 ch = data[i + j];
+                // The writer reserves two bytes per remaining character.
+                // For ASCII the second byte is outside the logical output.
+                memcpy(p, STRINGLIB(utf8_pairs)[ch], 2);
+                p += 1 + (ch >> 7);
+            }
+        }
+    }
+#elif STRINGLIB_SIZEOF_CHAR > 1
+    // A fixed-width prefix needs only one width check per character.
+    // After it ends, use the general loop for the rest of the string.
+    if (size >= 8) {
+        for (; i < size; i++) {
+            Py_UCS4 ch = data[i];
+# if STRINGLIB_SIZEOF_CHAR == 2
+            if (ch < 0x800 || Py_UNICODE_IS_SURROGATE(ch)) {
+                break;
+            }
+            STRINGLIB(utf8_write_three)(p, ch);
+            p += 3;
+# else
+            if (ch < 0x10000) {
+                break;
+            }
+            STRINGLIB(utf8_write_four)(p, ch);
+            p += 4;
+# endif
+        }
+    }
+#endif
+    for (; i < size;) {
         Py_UCS4 ch = data[i++];
 
         if (ch < 0x80) {
@@ -342,9 +419,8 @@ STRINGLIB(utf8_encoder)(PyObject *unicode,
             case _Py_ERROR_SURROGATEPASS:
                 for (k=startpos; k<endpos; k++) {
                     ch = data[k];
-                    *p++ = (char)(0xe0 | (ch >> 12));
-                    *p++ = (char)(0x80 | ((ch >> 6) & 0x3f));
-                    *p++ = (char)(0x80 | (ch & 0x3f));
+                    STRINGLIB(utf8_write_three)(p, ch);
+                    p += 3;
                 }
                 i += (endpos - startpos - 1);
                 break;
@@ -446,19 +522,16 @@ STRINGLIB(utf8_encoder)(PyObject *unicode,
         if (ch < 0x10000)
 #endif
         {
-            *p++ = (char)(0xe0 | (ch >> 12));
-            *p++ = (char)(0x80 | ((ch >> 6) & 0x3f));
-            *p++ = (char)(0x80 | (ch & 0x3f));
+            STRINGLIB(utf8_write_three)(p, ch);
+            p += 3;
         }
 #if STRINGLIB_SIZEOF_CHAR > 2
         else /* ch >= 0x10000 */
         {
             assert(ch <= MAX_UNICODE);
             /* Encode UCS4 Unicode ordinals */
-            *p++ = (char)(0xf0 | (ch >> 18));
-            *p++ = (char)(0x80 | ((ch >> 12) & 0x3f));
-            *p++ = (char)(0x80 | ((ch >> 6) & 0x3f));
-            *p++ = (char)(0x80 | (ch & 0x3f));
+            STRINGLIB(utf8_write_four)(p, ch);
+            p += 4;
         }
 #endif /* STRINGLIB_SIZEOF_CHAR > 2 */
 #endif /* STRINGLIB_SIZEOF_CHAR > 1 */
@@ -481,6 +554,8 @@ STRINGLIB(utf8_encoder)(PyObject *unicode,
     return NULL;
 #endif
 }
+
+#undef ASCII_CHAR_MASK
 
 /* The pattern for constructing UCS2-repeated masks. */
 #if SIZEOF_LONG == 8
