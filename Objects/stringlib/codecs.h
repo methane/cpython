@@ -50,43 +50,47 @@ STRINGLIB(utf8_decode)(const char **inptr, const char *end,
     STRINGLIB_CHAR *p = dest + *outpos;
 
     while (s < end) {
-        ch = (unsigned char)*s;
+        Py_ssize_t remaining = end - s;
+        uint32_t word = 0;
+        if (remaining >= 4) {
+            memcpy(&word, s, sizeof(word));
+        }
+        else {
+            memcpy(&word, s, remaining);
+        }
+        uint32_t bytes = PY_LITTLE_ENDIAN ? word : _Py_bswap32(word);
+        ch = bytes & 0xff;
 
         if (ch < 0x80) {
-            /* Fast path for runs of ASCII characters. If the next byte is
-               non-ASCII, copy just one byte. Otherwise, scan eight bytes at a
-               time with memcpy, which does not require an aligned input. */
-            if (end - s >= 2 && (unsigned char)s[1] >= 0x80) {
+            if (remaining < 4 || (word & UINT32_C(0x80808080))) {
                 *p++ = ch;
                 s++;
                 continue;
             }
-            while (end - s >= 8) {
+            STRINGLIB(utf8_ascii4)(p, word);
+            s += 4;
+            p += 4;
+            remaining -= 4;
+
+            while (remaining >= 8) {
                 uint64_t v;
                 memcpy(&v, s, sizeof(v));
-                uint32_t first = (uint32_t)(v >> (PY_LITTLE_ENDIAN ? 0 : 32));
                 if (v & ASCII_CHAR_MASK) {
-                    /* The non-ASCII byte in this word ends the loop. */
-                    while ((unsigned char)*s < 0x80) {
-                        *p++ = (unsigned char)*s++;
-                    }
                     break;
                 }
+#if STRINGLIB_SIZEOF_CHAR == 1
+                memcpy(p, &v, sizeof(v));
+#else
+                uint32_t first = (uint32_t)(v >> (PY_LITTLE_ENDIAN ? 0 : 32));
                 uint32_t second = (uint32_t)(v >> (PY_LITTLE_ENDIAN ? 32 : 0));
                 STRINGLIB(utf8_ascii4)(p, first);
                 STRINGLIB(utf8_ascii4)(p + 4, second);
+#endif
                 s += 8;
                 p += 8;
+                remaining -= 8;
             }
-            if (s == end) {
-                break;
-            }
-            ch = (unsigned char)*s;
-            if (ch < 0x80) {
-                s++;
-                *p++ = ch;
-                continue;
-            }
+            continue;
         }
 
         if (ch < 0xE0) {
@@ -98,12 +102,12 @@ STRINGLIB(utf8_decode)(const char **inptr, const char *end,
                 \xC0-\xC1 -- fake 0000-007F */
                 goto InvalidStart;
             }
-            if (end - s < 2) {
+            if (remaining < 2) {
                 /* unexpected end of data: the caller will decide whether
                    it's an error or not */
                 break;
             }
-            ch2 = (unsigned char)s[1];
+            ch2 = (bytes >> 8) & 0xff;
             if (!IS_CONTINUATION_BYTE(ch2))
                 /* invalid continuation byte */
                 goto InvalidContinuation1;
@@ -122,20 +126,20 @@ STRINGLIB(utf8_decode)(const char **inptr, const char *end,
         if (ch < 0xF0) {
             /* \xE0\xA0\x80-\xEF\xBF\xBF -- 0800-FFFF */
             Py_UCS4 ch2, ch3;
-            if (end - s < 3) {
+            if (remaining < 3) {
                 /* unexpected end of data: the caller will decide whether
                    it's an error or not */
-                if (end - s < 2)
+                if (remaining < 2)
                     break;
-                ch2 = (unsigned char)s[1];
+                ch2 = (bytes >> 8) & 0xff;
                 if (!IS_CONTINUATION_BYTE(ch2) ||
                     (ch2 < 0xA0 ? ch == 0xE0 : ch == 0xED))
                     /* for clarification see comments below */
                     goto InvalidContinuation1;
                 break;
             }
-            ch2 = (unsigned char)s[1];
-            ch3 = (unsigned char)s[2];
+            ch2 = (bytes >> 8) & 0xff;
+            ch3 = (bytes >> 16) & 0xff;
             if (!IS_CONTINUATION_BYTE(ch2)) {
                 /* invalid continuation byte */
                 goto InvalidContinuation1;
@@ -172,26 +176,26 @@ STRINGLIB(utf8_decode)(const char **inptr, const char *end,
         if (ch < 0xF5) {
             /* \xF0\x90\x80\x80-\xF4\x8F\xBF\xBF -- 10000-10FFFF */
             Py_UCS4 ch2, ch3, ch4;
-            if (end - s < 4) {
+            if (remaining < 4) {
                 /* unexpected end of data: the caller will decide whether
                    it's an error or not */
-                if (end - s < 2)
+                if (remaining < 2)
                     break;
-                ch2 = (unsigned char)s[1];
+                ch2 = (bytes >> 8) & 0xff;
                 if (!IS_CONTINUATION_BYTE(ch2) ||
                     (ch2 < 0x90 ? ch == 0xF0 : ch == 0xF4))
                     /* for clarification see comments below */
                     goto InvalidContinuation1;
-                if (end - s < 3)
+                if (remaining < 3)
                     break;
-                ch3 = (unsigned char)s[2];
+                ch3 = (bytes >> 16) & 0xff;
                 if (!IS_CONTINUATION_BYTE(ch3))
                     goto InvalidContinuation2;
                 break;
             }
-            ch2 = (unsigned char)s[1];
-            ch3 = (unsigned char)s[2];
-            ch4 = (unsigned char)s[3];
+            ch2 = (bytes >> 8) & 0xff;
+            ch3 = (bytes >> 16) & 0xff;
+            ch4 = (bytes >> 24);
             if (!IS_CONTINUATION_BYTE(ch2)) {
                 /* invalid continuation byte */
                 goto InvalidContinuation1;
