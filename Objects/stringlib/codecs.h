@@ -61,22 +61,29 @@ STRINGLIB(utf8_decode)(const char **inptr, const char *end,
                 s++;
                 continue;
             }
-            while (end - s >= 8) {
+            Py_ssize_t remaining = end - s;
+            while (remaining >= 8) {
                 uint64_t v;
                 memcpy(&v, s, sizeof(v));
-                uint32_t first = (uint32_t)(v >> (PY_LITTLE_ENDIAN ? 0 : 32));
                 if (v & ASCII_CHAR_MASK) {
-                    /* The non-ASCII byte in this word ends the loop. */
-                    while ((unsigned char)*s < 0x80) {
+                    /* Only copy the ASCII prefix of the current word. */
+                    const char *limit = s + 8;
+                    while (s < limit && (unsigned char)*s < 0x80) {
                         *p++ = (unsigned char)*s++;
                     }
                     break;
                 }
+#if STRINGLIB_SIZEOF_CHAR == 1
+                memcpy(p, &v, sizeof(v));
+#else
+                uint32_t first = (uint32_t)(v >> (PY_LITTLE_ENDIAN ? 0 : 32));
                 uint32_t second = (uint32_t)(v >> (PY_LITTLE_ENDIAN ? 32 : 0));
                 STRINGLIB(utf8_ascii4)(p, first);
                 STRINGLIB(utf8_ascii4)(p + 4, second);
+#endif
                 s += 8;
                 p += 8;
+                remaining -= 8;
             }
             if (s == end) {
                 break;
