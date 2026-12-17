@@ -2347,7 +2347,7 @@ PyUnicode_FromKindAndData(int kind, const void *buffer, Py_ssize_t size)
 }
 
 Py_UCS4
-_PyUnicode_ScanMaxChar(PyObject *unicode, Py_ssize_t start, Py_ssize_t end)
+_PyUnicode_FindMaxChar(PyObject *unicode, Py_ssize_t start, Py_ssize_t end)
 {
     int kind;
     const void *startptr, *endptr;
@@ -2355,6 +2355,9 @@ _PyUnicode_ScanMaxChar(PyObject *unicode, Py_ssize_t start, Py_ssize_t end)
     assert(0 <= start);
     assert(end <= PyUnicode_GET_LENGTH(unicode));
     assert(start <= end);
+
+    if (start == 0 && end == PyUnicode_GET_LENGTH(unicode))
+        return PyUnicode_MAX_CHAR_VALUE(unicode);
 
     if (start == end)
         return 127;
@@ -2376,15 +2379,6 @@ _PyUnicode_ScanMaxChar(PyObject *unicode, Py_ssize_t start, Py_ssize_t end)
     default:
         Py_UNREACHABLE();
     }
-}
-
-Py_UCS4
-_PyUnicode_FindMaxChar(PyObject *unicode, Py_ssize_t start, Py_ssize_t end)
-{
-    if (start == 0 && end == PyUnicode_GET_LENGTH(unicode)) {
-        return PyUnicode_MAX_CHAR_VALUE(unicode);
-    }
-    return _PyUnicode_ScanMaxChar(unicode, start, end);
 }
 
 /* Ensure that a string uses the most efficient storage, if it is not the
@@ -5196,7 +5190,7 @@ unicode_decode_utf8_impl(_PyUnicodeWriter *writer,
                          const char *starts, const char *s, const char *end,
                          _Py_error_handler error_handler,
                          const char *errors,
-                         Py_ssize_t *consumed, int sized_for_valid)
+                         Py_ssize_t *consumed)
 {
     Py_ssize_t startinpos, endinpos;
     const char *errmsg = "";
@@ -5217,13 +5211,6 @@ unicode_decode_utf8_impl(_PyUnicodeWriter *writer,
         } else {
             assert(kind == PyUnicode_4BYTE_KIND);
             ch = ucs4lib_utf8_decode(&s, end, writer->data, &writer->pos);
-        }
-
-        /* Exact sizing counts valid characters. Error handlers may emit one
-           character per invalid byte and a truncated lead may have suggested
-           a wider output than the consumed prefix actually needs. */
-        if (sized_for_valid && ch <= 4 && s != end) {
-            writer->recheck_maxchar = 1;
         }
 
         switch (ch) {
@@ -5263,16 +5250,6 @@ unicode_decode_utf8_impl(_PyUnicodeWriter *writer,
 
         if (error_handler == _Py_ERROR_UNKNOWN)
             error_handler = _Py_GetErrorHandler(errors);
-
-        if (sized_for_valid) {
-            // These handlers can produce a character for each invalid byte.
-            if ((error_handler == _Py_ERROR_REPLACE ||
-                 error_handler == _Py_ERROR_SURROGATEESCAPE) &&
-                _PyUnicodeWriter_Prepare(writer, end - s, 127) < 0) {
-                goto onError;
-            }
-            sized_for_valid = 0;
-        }
 
         switch (error_handler) {
         case _Py_ERROR_IGNORE:
@@ -5416,9 +5393,9 @@ unicode_decode_utf8(const char *s, Py_ssize_t size,
     Py_ssize_t maxsize = size;
 
     unsigned char ch = (unsigned char)(s[pos]);
-    int sized_for_valid = 0;
-    if (ch >= 0xc2 && ch <= 0xf4 &&
-        (size >= UTF8_SHORT_LIMIT || (error_handler == _Py_ERROR_STRICT && !consumed))) {
+    if (error_handler == _Py_ERROR_STRICT && !consumed &&
+        ch >= 0xc2 && ch <= 0xf4)
+    {
         maxsize = pos + utf8_count_codepoints((const unsigned char *)s + pos,
                                               (const unsigned char *)end);
         // The first non-ASCII lead byte determines the initial storage width.
@@ -5431,7 +5408,6 @@ unicode_decode_utf8(const char *s, Py_ssize_t size,
         else {
             maxchr = 0x10ffff;
         }
-        sized_for_valid = (error_handler != _Py_ERROR_STRICT || consumed != NULL);
     }
     PyObject *u = PyUnicode_New(maxsize, maxchr);
     if (!u) {
@@ -5441,6 +5417,9 @@ unicode_decode_utf8(const char *s, Py_ssize_t size,
     // Use _PyUnicodeWriter after fast path is failed.
     _PyUnicodeWriter writer;
     _PyUnicodeWriter_InitWithBuffer(&writer, u);
+    // A registered error handler can expand the output even in strict mode.
+    // Keep its byte-based sizing hint separate from the initial allocation.
+    writer.min_length = size;
     if (maxchr <= 255) {
         memcpy(PyUnicode_1BYTE_DATA(u), s, pos);
         s += pos;
@@ -5449,7 +5428,7 @@ unicode_decode_utf8(const char *s, Py_ssize_t size,
 
     if (unicode_decode_utf8_impl(&writer, starts, s, end,
                                  error_handler, errors,
-                                 consumed, sized_for_valid) < 0) {
+                                 consumed) < 0) {
         _PyUnicodeWriter_Dealloc(&writer);
         return NULL;
     }
@@ -5497,7 +5476,7 @@ _PyUnicode_DecodeUTF8Writer(_PyUnicodeWriter *writer,
     }
 
     int res = unicode_decode_utf8_impl(writer, starts, s, end,
-                                       error_handler, errors, consumed, 0);
+                                       error_handler, errors, consumed);
     if (res < 0) {
         goto error;
     }

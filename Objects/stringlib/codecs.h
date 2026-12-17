@@ -53,39 +53,33 @@ STRINGLIB(utf8_decode)(const char **inptr, const char *end,
         ch = (unsigned char)*s;
 
         if (ch < 0x80) {
-            /* Fast path for runs of ASCII characters. If the next byte is
-               non-ASCII, copy just one byte. Otherwise, scan eight bytes at a
-               time with memcpy, which does not require an aligned input. */
-            if (end - s >= 2 && (unsigned char)s[1] >= 0x80) {
+            if (end - s >= 8 && (unsigned char)s[3] < 0x80) {
+                Py_ssize_t remaining = end - s;
+                while (remaining >= 8) {
+                    uint64_t v;
+                    memcpy(&v, s, sizeof(v));
+                    if (v & ASCII_CHAR_MASK) {
+                        break;
+                    }
+#if STRINGLIB_SIZEOF_CHAR == 1
+                    memcpy(p, &v, sizeof(v));
+#else
+                    uint32_t first = (uint32_t)(v >> (PY_LITTLE_ENDIAN ? 0 : 32));
+                    uint32_t second = (uint32_t)(v >> (PY_LITTLE_ENDIAN ? 32 : 0));
+                    STRINGLIB(utf8_ascii4)(p, first);
+                    STRINGLIB(utf8_ascii4)(p + 4, second);
+#endif
+                    s += 8;
+                    p += 8;
+                    remaining -= 8;
+                }
+            }
+            while (s != end && (ch = (unsigned char)*s) < 0x80) {
                 *p++ = ch;
                 s++;
-                continue;
-            }
-            while (end - s >= 8) {
-                uint64_t v;
-                memcpy(&v, s, sizeof(v));
-                uint32_t first = (uint32_t)(v >> (PY_LITTLE_ENDIAN ? 0 : 32));
-                if (v & ASCII_CHAR_MASK) {
-                    /* The non-ASCII byte in this word ends the loop. */
-                    while ((unsigned char)*s < 0x80) {
-                        *p++ = (unsigned char)*s++;
-                    }
-                    break;
-                }
-                uint32_t second = (uint32_t)(v >> (PY_LITTLE_ENDIAN ? 32 : 0));
-                STRINGLIB(utf8_ascii4)(p, first);
-                STRINGLIB(utf8_ascii4)(p + 4, second);
-                s += 8;
-                p += 8;
             }
             if (s == end) {
                 break;
-            }
-            ch = (unsigned char)*s;
-            if (ch < 0x80) {
-                s++;
-                *p++ = ch;
-                continue;
             }
         }
 

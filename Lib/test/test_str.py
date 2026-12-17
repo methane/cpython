@@ -2002,10 +2002,13 @@ class StrTest(string_tests.StringLikeTest,
             self.assertRaises(UnicodeDecodeError,
                               (b'\xF4'+cb+b'\xBF\xBF').decode, 'utf-8')
 
-    @support.cpython_only
-    def test_utf8_decode_singleton_after_ignoring_errors(self):
-        data = b"\xf4\x90" * 64 + "é".encode()
-        self.assertIs(data.decode(errors="ignore"), chr(0xe9))
+    def test_utf8_decode_expanding_error_handler(self):
+        prefix = "café " * 20
+        data = prefix.encode() + b"\xff!"
+        expected = prefix + r"\xff!"
+        self.assertEqual(data.decode(errors="backslashreplace"), expected)
+        self.assertEqual(codecs.utf_8_decode(data, "backslashreplace", False),
+                         (expected, len(data)))
 
     def test_issue127903(self):
         # gh-127903: ``_copy_characters`` crashes on DEBUG builds when
