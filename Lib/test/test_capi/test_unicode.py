@@ -528,6 +528,39 @@ class UTF8StorageTests(unittest.TestCase):
             self.assertEqual(_testcapi.unicode_storage(result)[:4], (1, 1, 0, 0))
         self.assertEqual(_testcapi.unicode_storage(unchanged)[-1], 0)
 
+    def test_unbounded_methods_with_cached_fsr(self):
+        # Without start/end arguments, a UTF-8 string is scanned as UTF-8
+        # even if an earlier indexed access left an FSR cache behind.
+        text = '\u2000\t日é\0😀\udcff日\u2000'
+        value = self.make_string(text)
+        _testcapi.unicode_materialize_fsr(value)
+        self.assertEqual(_testcapi.unicode_storage(value)[:4], (1, 1, 1, 1))
+        for needle in ('日', 'é', '\0', '😀', '\udcff', '日\u2000', 'missing'):
+            with self.subTest(needle=needle):
+                self.assertEqual(needle in value, needle in text)
+                self.assertEqual(value.count(needle), text.count(needle))
+                self.assertEqual(value.find(needle), text.find(needle))
+                self.assertEqual(value.rfind(needle), text.rfind(needle))
+                self.assertEqual(value.startswith(needle),
+                                 text.startswith(needle))
+                self.assertEqual(value.endswith(needle), text.endswith(needle))
+        for sep in (None, '\u2000', '\u2000日', 'é😀\udcff'):
+            for method in ('strip', 'lstrip', 'rstrip'):
+                with self.subTest(sep=sep, method=method):
+                    self.assertEqual(getattr(value, method)(sep),
+                                     getattr(text, method)(sep))
+        self.assertEqual(value.expandtabs(3), text.expandtabs(3))
+        self.assertEqual(value.upper(), text.upper())
+        self.assertEqual(value.isprintable(), text.isprintable())
+        self.assertEqual(value.encode('utf-16', 'surrogatepass'),
+                         text.encode('utf-16', 'surrogatepass'))
+        self.assertEqual(value.encode('utf-32', 'surrogatepass'),
+                         text.encode('utf-32', 'surrogatepass'))
+        # Bounded operations still use the cache.
+        self.assertEqual(value.find('日', 4), text.find('日', 4))
+        self.assertEqual(value.count('日', 1, -1), text.count('日', 1, -1))
+        self.assertEqual(value[2:5], text[2:5])
+
     def test_tailmatch_storage_combinations(self):
         texts = ('a\0b', 'é日😀\udcff', '日日本', '本日日', '')
         for text in texts:

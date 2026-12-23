@@ -1252,7 +1252,9 @@ unicode_utf8_prev(const unsigned char **ptr)
     return unicode_utf8_next(&p);
 }
 
-/* Sequential readers reuse a cached FSR; callers materialize it when needed. */
+/* Sequential readers scan the primary representation. A UTF-8 string's FSR
+   cache is only used after a caller that needs random access requests it with
+   unicode_scan_materialize() or unicode_scan_seek(). */
 typedef struct {
     int kind;
     const void *data;
@@ -1265,7 +1267,8 @@ unicode_scan_init(unicode_scan *reader, PyObject *self)
     reader->kind = PyUnicode_KIND(self);
     if (_PyASCIIObject_CAST(self)->state.utf8_storage) {
         PyCompactUnicodeObject *u = _PyCompactUnicodeObject_CAST(self);
-        reader->data = FT_ATOMIC_LOAD_PTR_ACQUIRE(u->fsr);
+        reader->data = _PyASCIIObject_CAST(self)->state.fsr_primary
+            ? FT_ATOMIC_LOAD_PTR_ACQUIRE(u->fsr) : NULL;
         reader->utf8 = (const unsigned char *)unicode_utf8_data(self);
     }
     else {

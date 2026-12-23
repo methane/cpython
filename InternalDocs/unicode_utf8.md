@@ -81,11 +81,14 @@ whitespace splitting, partitioning, line splitting, stripping, joining,
 repetition, padding, zero filling, and tab expansion. Bounded searches translate
 character offsets to byte boundaries; returned indices count code points.
 Suffix operations locate boundaries from the end when that is closer.
-Once indexed access has materialized a FSR, prefix/suffix matching, contiguous
-slices, and forward/reverse searches reuse it. Repeated operations at character
-offsets then avoid rescanning the UTF-8 payload to locate each boundary. Search
-needles are read sequentially or converted into a temporary matching-width
-buffer, without materializing their FSR.
+Operations given explicit character offsets (contiguous slices, and searches,
+counts and prefix/suffix matching with `start` or `end`) materialize or reuse
+the FSR, so repeated calls at increasing offsets do not rescan the UTF-8
+payload to locate each boundary. Without offsets, a UTF-8 string is always
+processed as UTF-8, whether or not a FSR has been cached; the fixed-width paths
+of those operations only serve FSR-primary strings. Search needles are read
+sequentially or converted into a temporary matching-width buffer, without
+materializing their FSR.
 
 UTF-8 search, explicit-separator split/partition, replacement and tab expansion use
 a UTF-8 view: existing storage is retained, while FSR-only inputs
@@ -98,7 +101,7 @@ fixed-width implementations.
 
 Character predicates (`isalpha`, `isalnum`, `isspace`, `isdecimal`, `isdigit`,
 `isnumeric`, `islower`, `isupper`, `istitle`, and `isprintable`) decode sequentially
-without allocating an FSR, or reuse an existing FSR. `isascii`, `isidentifier`,
+without allocating or consulting an FSR cache. `isascii`, `isidentifier`,
 length, iteration, comparisons, hashing and UTF-8 output already have native
 paths. Case conversion uses one loop over the same sequential reader for both
 representations and writes mapped code points into a temporary UTF-8 buffer.
@@ -150,10 +153,8 @@ input memory; `--warm` measures calls after indexing has materialized a FSR,
 and `--fsr` measures writable FSR inputs (requires `_testcapi`).
 Use matching build options. Avoid interpreting debug-build ratios as release
 performance claims. The byte-oriented methods preserve existing ASCII
-specializations where applicable.
-Whitespace and line splitting also reuse an already materialized FSR to avoid
-paying to decode the same text again. Impossible matches are rejected using
-length and known character-width metadata before scanning either payload.
+specializations where applicable. Impossible matches are rejected using length
+and known character-width metadata before scanning either payload.
 
 ## Construction and compatibility
 
