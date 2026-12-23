@@ -294,7 +294,10 @@ skip_optional_pos:
             PyUnicode_GET_LENGTH(args[2]));
         goto exit;
     }
-    order = PyUnicode_READ_CHAR(args[2], 0);
+    order = _PyUnicode_ReadCharNoAlloc(args[2], 0);
+    if ((Py_UCS4)order == (Py_UCS4)-1) {
+        goto exit;
+    }
 skip_optional_kwonly:
     return_value = memoryview_cast_impl((PyMemoryViewObject *)self, format, shape, order);
 
@@ -578,4 +581,4 @@ skip_optional:
 exit:
     return return_value;
 }
-/*[clinic end generated code: output=7a9860817332cee1 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=0af87b93307d3b03 input=a9049054013a1b77]*/
