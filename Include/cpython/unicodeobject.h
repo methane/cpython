@@ -471,6 +471,12 @@ PyAPI_FUNC(PyObject*) PyUnicode_FromKindAndData(
     const void *buffer,
     Py_ssize_t size);
 
+/* Create an instance of a str subtype with the same value as a str object,
+   like str.__new__(type, unicode) without the call overhead. */
+PyAPI_FUNC(PyObject*) PyUnicode_FromSubtype(
+    PyTypeObject *type,
+    PyObject *unicode);
+
 
 /* --- Private _PyUnicodeWriter API --------------------------------------- */
 

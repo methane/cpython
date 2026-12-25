@@ -383,6 +383,32 @@ APIs:
    .. versionadded:: 3.3
 
 
+.. c:function:: PyObject* PyUnicode_FromSubtype(PyTypeObject *type, PyObject *unicode)
+
+   Create an instance of *type*, a subtype of :class:`str`, with the same
+   value as the :class:`str` object *unicode*.
+
+   This is equivalent to ``str.__new__(type, unicode)`` for an exact
+   :class:`str` argument, without building an argument tuple.
+   The object is allocated with the :c:member:`~PyTypeObject.tp_alloc` slot
+   of *type*, so that any additional fields of a subtype defined in C are
+   zero-initialized; the caller is responsible for setting them.
+   Neither :c:member:`~PyTypeObject.tp_new` nor
+   :c:member:`~PyTypeObject.tp_init` of *type* is called, and the
+   :meth:`~object.__str__` method of *unicode* is not called.
+
+   If *type* is :c:data:`PyUnicode_Type`, return an exact :class:`str` with
+   the same value, which is *unicode* itself if it is already an exact
+   :class:`str`.
+
+   Return a new reference on success.
+   Set an exception and return ``NULL`` on failure; in particular,
+   raise :exc:`TypeError` if *type* is not a subtype of :class:`str` or
+   *unicode* is not a :class:`str` object.
+
+   .. versionadded:: next
+
+
 .. c:function:: PyObject* PyUnicode_FromStringAndSize(const char *str, Py_ssize_t size)
 
    Create a Unicode object from the char buffer *str*.  The bytes will be

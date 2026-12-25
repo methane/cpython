@@ -14458,6 +14458,28 @@ unicode_vectorcall(PyObject *type, PyObject *const *args,
     return PyUnicode_FromEncodedObject(object, encoding, errors);
 }
 
+PyObject *
+PyUnicode_FromSubtype(PyTypeObject *type, PyObject *unicode)
+{
+    if (!PyType_IsSubtype(type, &PyUnicode_Type)) {
+        PyErr_Format(PyExc_TypeError,
+                     "%N is not a subtype of str", type);
+        return NULL;
+    }
+    if (!PyUnicode_Check(unicode)) {
+        PyErr_Format(PyExc_TypeError,
+                     "expected a str object, got %T", unicode);
+        return NULL;
+    }
+    if (type == &PyUnicode_Type) {
+        if (PyUnicode_CheckExact(unicode)) {
+            return Py_NewRef(unicode);
+        }
+        return _PyUnicode_Copy(unicode);
+    }
+    return unicode_subtype_new(type, unicode);
+}
+
 static PyObject *
 unicode_subtype_new(PyTypeObject *type, PyObject *unicode)
 {

@@ -406,6 +406,65 @@ class CAPITest(unittest.TestCase):
                     # PyUnicode_FromKindAndData() fails with an assertion error
                     pass
 
+
+    def test_fromsubtype(self):
+        """Test PyUnicode_FromSubtype()"""
+        fromsubtype = _testcapi.unicode_fromsubtype
+
+        class Str(str):
+            __slots__ = ('attr',)
+            new_called = False
+            init_called = False
+
+            def __new__(cls, *args):
+                cls.new_called = True
+                return super().__new__(cls, *args)
+
+            def __init__(self, *args):
+                type(self).init_called = True
+
+            def __str__(self):
+                raise AssertionError('__str__ must not be called')
+
+        strings = [
+            '', 'a', 'abc', '\xa1\xa2\xa3',
+            '\u4f60\u597d', 'a\ud800b\udfffc',
+            '\U0001f600\U0001f601', 'ab\0cd',
+        ]
+        for s in strings:
+            with self.subTest(s=s):
+                hash(s)
+                obj = fromsubtype(Str, s)
+                self.assertIs(type(obj), Str)
+                self.assertEqual(str.__str__(obj), s)
+                self.assertEqual(len(obj), len(s))
+                self.assertEqual(hash(obj), hash(s))
+                self.assertEqual(obj.encode('utf-8', 'surrogatepass'),
+                                 s.encode('utf-8', 'surrogatepass'))
+                self.assertEqual(obj.isascii(), s.isascii())
+                obj.attr = 1
+                self.assertEqual(obj.attr, 1)
+
+                # the value of a subclass instance is used as is
+                obj2 = fromsubtype(Str, obj)
+                self.assertIs(type(obj2), Str)
+                self.assertIsNot(obj2, obj)
+                self.assertEqual(str.__str__(obj2), s)
+
+                # an exact str is returned for the str type
+                self.assertIs(fromsubtype(str, s), s)
+                exact = fromsubtype(str, obj)
+                self.assertIs(type(exact), str)
+                self.assertEqual(exact, s)
+        self.assertFalse(Str.new_called)
+        self.assertFalse(Str.init_called)
+
+        self.assertRaises(TypeError, fromsubtype, bytes, 'abc')
+        self.assertRaises(TypeError, fromsubtype, object, 'abc')
+        self.assertRaises(TypeError, fromsubtype, Str, b'abc')
+        self.assertRaises(TypeError, fromsubtype, Str, 42)
+        # CRASHES fromsubtype(Str, NULL)
+
     def test_substring(self):
         """Test PyUnicode_Substring()"""
         substring = _testlimitedcapi.unicode_substring
