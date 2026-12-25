@@ -2808,6 +2808,10 @@ PyUnicode_FromKindAndData:int:kind::
 PyUnicode_FromKindAndData:const void*:buffer::
 PyUnicode_FromKindAndData:Py_ssize_t:size::
 
+PyUnicode_FromSubtype:PyObject*::+1:
+PyUnicode_FromSubtype:PyTypeObject*:type:0:
+PyUnicode_FromSubtype:PyObject*:unicode:0:
+
 PyUnicode_FromStringAndSize:PyObject*::+1:
 PyUnicode_FromStringAndSize:const char*:u::
 PyUnicode_FromStringAndSize:Py_ssize_t:size::
