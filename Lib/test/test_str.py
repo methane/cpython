@@ -2011,6 +2011,35 @@ class StrTest(string_tests.StringLikeTest,
         d = datetime.datetime(2013, 11, 10, 14, 20, 59)
         self.assertEqual(d.strftime('%z'), '')
 
+    def test_utf8_decode_within_ascii_runs(self):
+        # The decoder skips ASCII a word at a time; check sequences at every
+        # alignment, and that invalid ones are still reported precisely.
+        valid = ['\x80', '\xff', '\u0100', '\u07ff', '\u0800', '\ud7ff',
+                 '\ue000', '\uffff', '\U00010000', '\U0010ffff']
+        invalid = [b'\x80', b'\xc0\x80', b'\xc1\xbf', b'\xc2', b'\xe0\x9f\xbf',
+                   b'\xe1\x80', b'\xed\xa0\x80', b'\xf0\x8f\xbf\xbf',
+                   b'\xf0\x90\x80', b'\xf4\x90\x80\x80', b'\xf5\x80\x80\x80',
+                   b'\xff']
+        for before in range(18):
+            for after in (0, 1, 7, 8, 9, 17):
+                prefix, suffix = 'a' * before, 'b' * after
+                for ch in valid:
+                    text = prefix + ch + suffix
+                    decoded = text.encode('utf-8').decode('utf-8')
+                    self.assertEqual(decoded, text)
+                    self.assertEqual(len(decoded), before + 1 + after)
+                    self.assertEqual(max(decoded), max(text))
+                for seq in invalid:
+                    data = prefix.encode() + seq + suffix.encode()
+                    with self.assertRaises(UnicodeDecodeError) as cm:
+                        data.decode('utf-8')
+                    self.assertEqual(cm.exception.start, before, data)
+                    self.assertEqual(data.decode('utf-8', 'ignore'),
+                                     prefix + suffix)
+                data = prefix.encode() + b'\xed\xa0\x80' + suffix.encode()
+                self.assertEqual(data.decode('utf-8', 'surrogatepass'),
+                                 prefix + '\ud800' + suffix)
+
     def test_issue8271(self):
         # Issue #8271: during the decoding of an invalid UTF-8 byte sequence,
         # only the start byte and the continuation byte(s) are now considered

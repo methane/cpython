@@ -718,61 +718,6 @@ unicode_utf8_pair_init(_PyUnicodeUTF8View views[2], PyObject *a, PyObject *b)
 }
 
 
-/* Validate before copying a UTF-8 payload. Invalid input is handled by the
-   existing decoder, preserving its error-handler and consumed-byte semantics. */
-static int
-unicode_validate_utf8(const unsigned char *p, const unsigned char *end,
-                      Py_ssize_t *length, Py_UCS4 *maxchar,
-                      int allow_surrogates, int *has_surrogates)
-{
-    while (p < end) {
-        Py_UCS4 ch = *p++;
-        if (ch >= 0x80) {
-            int extra;
-            Py_UCS4 minimum;
-            if (ch >= 0xc2 && ch < 0xe0) {
-                extra = 1;
-                minimum = 0x80;
-                ch &= 0x1f;
-            }
-            else if (ch >= 0xe0 && ch < 0xf0) {
-                extra = 2;
-                minimum = 0x800;
-                ch &= 0x0f;
-            }
-            else if (ch >= 0xf0 && ch <= 0xf4) {
-                extra = 3;
-                minimum = 0x10000;
-                ch &= 7;
-            }
-            else {
-                return 0;
-            }
-            if (end - p < extra) {
-                return 0;
-            }
-            for (int i = 0; i < extra; i++) {
-                if ((*p & 0xc0) != 0x80) {
-                    return 0;
-                }
-                ch = (ch << 6) | (*p++ & 0x3f);
-            }
-            if (ch < minimum || ch > MAX_UNICODE) {
-                return 0;
-            }
-            if (Py_UNICODE_IS_SURROGATE(ch)) {
-                if (!allow_surrogates) {
-                    return 0;
-                }
-                *has_surrogates = 1;
-            }
-        }
-        *maxchar = Py_MAX(*maxchar, ch);
-        (*length)++;
-    }
-    return 1;
-}
-
 /* The cursor is a byte offset for UTF-8 and a character offset for FSR. */
 static Py_UCS4
 unicode_next_codepoint(PyObject *op, Py_ssize_t *offset)
@@ -5466,6 +5411,87 @@ find_first_nonascii(const unsigned char *start, const unsigned char *end)
 #endif
 }
 
+/* Validate before copying a UTF-8 payload. Invalid input is handled by the
+   existing decoder, preserving its error-handler and consumed-byte semantics.
+   The character width is derived from the largest leading byte, so code
+   points are never assembled. */
+static int
+unicode_validate_utf8(const unsigned char *p, const unsigned char *end,
+                      Py_ssize_t *plength, Py_UCS4 *maxchar,
+                      int allow_surrogates, int *has_surrogates)
+{
+    Py_ssize_t length = *plength;
+    unsigned int maxlead = 0;
+    int surrogates = 0;
+    while (p < end) {
+        unsigned int ch = *p;
+        if (ch < 0x80) {
+            if (end - p >= SIZEOF_SIZE_T) {
+                size_t w;
+                memcpy(&w, p, sizeof(w));
+                w &= ASCII_CHAR_MASK;
+                if (w == 0) {
+                    p += SIZEOF_SIZE_T;
+                    length += SIZEOF_SIZE_T;
+                    continue;
+                }
+#if PY_LITTLE_ENDIAN && HAVE_CTZ
+                Py_ssize_t n = (ctz(w) - 7) / 8;
+                p += n;
+                length += n;
+                continue;
+#endif
+            }
+            p++;
+            length++;
+            continue;
+        }
+        if (ch < 0xe0) {
+            if (ch < 0xc2 || end - p < 2 || (p[1] & 0xc0) != 0x80) {
+                return 0;
+            }
+            p += 2;
+        }
+        else if (ch < 0xf0) {
+            if (end - p < 3) {
+                return 0;
+            }
+            unsigned int c1 = p[1];
+            if ((c1 & 0xc0) != 0x80 || (p[2] & 0xc0) != 0x80 ||
+                (ch == 0xe0 && c1 < 0xa0)) {
+                return 0;
+            }
+            if (ch == 0xed && c1 >= 0xa0) {
+                if (!allow_surrogates) {
+                    return 0;
+                }
+                surrogates = 1;
+            }
+            p += 3;
+        }
+        else {
+            if (ch > 0xf4 || end - p < 4) {
+                return 0;
+            }
+            unsigned int c1 = p[1];
+            if ((c1 & 0xc0) != 0x80 || (p[2] & 0xc0) != 0x80 ||
+                (p[3] & 0xc0) != 0x80 ||
+                (ch == 0xf0 && c1 < 0x90) || (ch == 0xf4 && c1 >= 0x90)) {
+                return 0;
+            }
+            p += 4;
+        }
+        if (ch > maxlead) {
+            maxlead = ch;
+        }
+        length++;
+    }
+    *plength = length;
+    *maxchar = maxlead < 0xc4 ? 0xff : maxlead < 0xf0 ? 0xffff : MAX_UNICODE;
+    *has_surrogates = surrogates;
+    return 1;
+}
+
 static Py_ssize_t
 ascii_decode(const char *start, const char *end, Py_UCS1 *dest)
 {
@@ -5694,7 +5720,7 @@ unicode_decode_utf8(const char *s, Py_ssize_t size,
             *consumed = size;
         }
         if (length == 1 && maxchar < 256) {
-            return get_latin1_char((Py_UCS1)maxchar);
+            return get_latin1_char(((s[0] & 0x1f) << 6) | (s[1] & 0x3f));
         }
         PyCompactUnicodeObject *u = PyObject_Malloc(sizeof(*u) + size + 1);
         if (u == NULL) {
