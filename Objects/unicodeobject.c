@@ -1381,29 +1381,20 @@ _PyUnicode_FromValidatedUTF8(const char *data, Py_ssize_t size, Py_ssize_t lengt
         return _PyUnicode_FromASCII(data, length);
     }
     const unsigned char *p = (const unsigned char *)data;
-    const unsigned char *end = p + size;
-    Py_UCS4 maxchar = 127;
+    unsigned char maxbyte = 0;
+    for (Py_ssize_t i = 0; i < size; i++) {
+        maxbyte = Py_MAX(maxbyte, p[i]);
+    }
+    Py_UCS4 maxchar = maxbyte < 0xc4 ? 0xffU : maxbyte < 0xf0 ? 0xffffU : MAX_UNICODE;
     int surrogates = 0;
-    while (p < end) {
-        unsigned char ch = *p++;
-        if (ch < 0x80) {
-            continue;
-        }
-        if (ch < 0xe0) {
-            maxchar = Py_MAX(maxchar, ch < 0xc4 ? 0xffU : 0xffffU);
-            p++;
-        }
-        else if (ch < 0xf0) {
-            maxchar = Py_MAX(maxchar, 0xffffU);
-            surrogates |= ch == 0xed && *p >= 0xa0;
-            p += 2;
-        }
-        else {
-            maxchar = MAX_UNICODE;
-            p += 3;
-        }
-        if (maxchar == MAX_UNICODE && surrogates) {
-            break;
+    if (maxbyte >= 0xed) {
+        const unsigned char *q = p, *end = p + size;
+        while ((q = memchr(q, 0xed, end - q)) != NULL) {
+            if (q[1] >= 0xa0) {
+                surrogates = 1;
+                break;
+            }
+            q += 3;
         }
     }
     return _PyUnicode_FromUTF8AndMetadata(data, size, length, maxchar, surrogates);
@@ -2746,23 +2737,36 @@ unicode_from_kind_and_data(int kind, const void *buffer, Py_ssize_t size)
         return _PyUnicode_FromASCII(buffer, size);
     }
 
-    Py_ssize_t bytes = 0;
+    Py_ssize_t bytes = size;
     Py_UCS4 maxchar = 0;
     int surrogates = 0;
-    for (Py_ssize_t i = 0; i < size; i++) {
-        Py_UCS4 ch = PyUnicode_READ(kind, buffer, i);
-        if (ch > MAX_UNICODE) {
-            PyErr_SetString(PyExc_SystemError,
-                            "invalid maximum character passed to PyUnicode_New");
-            return NULL;
-        }
-        int width = ch < 0x80 ? 1 : ch < 0x800 ? 2 : ch < 0x10000 ? 3 : 4;
-        if (bytes > PY_SSIZE_T_MAX - width) {
-            return PyErr_NoMemory();
-        }
-        bytes += width;
-        maxchar = Py_MAX(maxchar, ch);
-        surrogates |= Py_UNICODE_IS_SURROGATE(ch);
+#define SIZE_LOOP(TYPE, WIDE) \
+    do { \
+        const TYPE *in = (const TYPE *)buffer; \
+        Py_ssize_t extra = 0, sur = 0; \
+        Py_UCS4 m = 0; \
+        for (Py_ssize_t i = 0; i < size; i++) { \
+            Py_UCS4 ch = in[i]; \
+            extra += (ch >= 0x80) + (WIDE && ch >= 0x800) \
+                     + (WIDE && ch >= 0x10000); \
+            sur += WIDE && (ch - 0xd800U) < 0x800U; \
+            m = Py_MAX(m, ch); \
+        } \
+        bytes += extra; maxchar = m; surrogates = sur != 0; \
+    } while (0)
+    if (size > PY_SSIZE_T_MAX / 4) {
+        return PyErr_NoMemory();
+    }
+    switch (kind) {
+    case PyUnicode_1BYTE_KIND: SIZE_LOOP(Py_UCS1, 0); break;
+    case PyUnicode_2BYTE_KIND: SIZE_LOOP(Py_UCS2, 1); break;
+    default: SIZE_LOOP(Py_UCS4, 1); break;
+    }
+#undef SIZE_LOOP
+    if (maxchar > MAX_UNICODE) {
+        PyErr_SetString(PyExc_SystemError,
+                        "invalid maximum character passed to PyUnicode_New");
+        return NULL;
     }
     char *data;
     PyObject *result = unicode_new_utf8(bytes, size, maxchar, surrogates, &data);
@@ -2770,9 +2774,19 @@ unicode_from_kind_and_data(int kind, const void *buffer, Py_ssize_t size)
         return NULL;
     }
     unsigned char *out = (unsigned char *)data;
-    for (Py_ssize_t i = 0; i < size; i++) {
-        out = _PyUnicode_WriteUTF8Char(out, PyUnicode_READ(kind, buffer, i));
+#define ENCODE_LOOP(TYPE) \
+    do { \
+        const TYPE *in = (const TYPE *)buffer; \
+        for (Py_ssize_t i = 0; i < size; i++) { \
+            out = _PyUnicode_WriteUTF8Char(out, in[i]); \
+        } \
+    } while (0)
+    switch (kind) {
+    case PyUnicode_1BYTE_KIND: ENCODE_LOOP(Py_UCS1); break;
+    case PyUnicode_2BYTE_KIND: ENCODE_LOOP(Py_UCS2); break;
+    default: ENCODE_LOOP(Py_UCS4); break;
     }
+#undef ENCODE_LOOP
     assert(out == (unsigned char *)data + bytes);
     assert(_PyUnicode_CheckConsistency(result, 1));
     return result;

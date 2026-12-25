@@ -249,6 +249,12 @@ _PyUnicodeWriter_WriteChar(_PyUnicodeWriter *writer, Py_UCS4 ch)
         Py_DECREF(str);
         return res;
     }
+    if (writer->readonly == NULL && writer->utf8_size - writer->utf8_pos >= 4) {
+        unsigned char *out = (unsigned char *)writer->utf8 + writer->utf8_pos;
+        writer->utf8_pos = (char *)_PyUnicode_WriteUTF8Char(out, ch) - writer->utf8;
+        writer->pos++;
+        return 0;
+    }
     unsigned char bytes[4];
     Py_ssize_t size = _PyUnicode_WriteUTF8Char(bytes, ch) - bytes;
     return _PyUnicodeWriter_WriteUTF8(writer, (const char *)bytes, size, 1);
@@ -302,6 +308,36 @@ static int
 unicode_writer_write_wide(_PyUnicodeWriter *writer, const void *data,
                           int kind, Py_ssize_t size, int join_surrogates)
 {
+    if (kind == PyUnicode_4BYTE_KIND && !join_surrogates) {
+        const Py_UCS4 *in = (const Py_UCS4 *)data;
+        Py_ssize_t extra = 0;
+        Py_UCS4 m = 0;
+        if (size > PY_SSIZE_T_MAX / 4) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        for (Py_ssize_t i = 0; i < size; i++) {
+            Py_UCS4 ch = in[i];
+            extra += (ch >= 0x80) + (ch >= 0x800) + (ch >= 0x10000);
+            m = Py_MAX(m, ch);
+        }
+        if (m > _Py_MAX_UNICODE) {
+            PyErr_Format(PyExc_ValueError,
+                         "character U+%x is not in range [U+0000; U+%x]",
+                         m, _Py_MAX_UNICODE);
+            return -1;
+        }
+        if (size == 0)
+            return 0;
+        if (_PyUnicodeWriter_PrepareUTF8(writer, size + extra) < 0)
+            return -1;
+        unsigned char *out = (unsigned char *)_PyUnicodeWriter_UTF8Data(writer);
+        for (Py_ssize_t i = 0; i < size; i++) {
+            out = _PyUnicode_WriteUTF8Char(out, in[i]);
+        }
+        _PyUnicodeWriter_AdvanceUTF8(writer, size + extra, size);
+        return 0;
+    }
     Py_ssize_t bytes = 0, length = 0;
     for (Py_ssize_t i = 0; i < size; length++) {
         Py_UCS4 ch = _PyUnicode_ReadWideChar(data, kind, size, &i, join_surrogates);
