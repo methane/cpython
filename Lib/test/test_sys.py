@@ -2011,6 +2011,17 @@ class SizeofTest(unittest.TestCase):
         check(s, size(compactfields) + 4)
         s[0]  # indexing does not allocate another representation
         check(s, size(compactfields) + 4)
+        # The position index: two pointers, a byte offset and 16 one-byte
+        # offsets for every 64 characters and for the end, and the number of
+        # an entry for every 256 bytes.
+        s = (chr(0x4000) * 1000).encode().decode()
+        check(s, size(compactfields) + 3000 + 1)
+        s[0], s[-1], s[:64], s[-64:]
+        check(s, size(compactfields) + 3000 + 1)
+        s[500]
+        check(s, size(compactfields) + 3000 + 1 +
+              struct.calcsize('2P') + 17 * struct.calcsize('n16B') +
+              12 * struct.calcsize('n'))
         # weakref
         import weakref
         if support.Py_GIL_DISABLED:

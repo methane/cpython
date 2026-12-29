@@ -344,26 +344,113 @@ unicode_utf8_pair_init(_PyUnicodeUTF8View views[2], PyObject *a, PyObject *b)
 }
 
 
-/* --- Positions in UTF-8 strings ----------------------------------------- */
+/* --- Position index of UTF-8 strings ------------------------------------
 
-/* Positions within UNICODE_INDEX_NEAR code points of either end of a range
-   are found by scanning from there. */
+   Python-level operations address a string by code point, while a UTF-8
+   string is stored by byte.  The two are converted with an index that is
+   built on first use, like the one of PyPy: for every 64 code points it
+   records the byte offset of the first one, and the one-byte distances
+   from there to every fourth code point.  It costs 24 bytes per 64 code
+   points.  Converting an index to a byte offset is a table lookup plus at
+   most three steps.  For the reverse, a second table gives the entry of
+   every 256th byte (8 bytes per 256 bytes); the entry of any other byte is
+   that one or one of the next four.
+
+   The index is not built for positions within UNICODE_INDEX_NEAR code points
+   of either end: they are found by scanning, so short strings and accesses
+   such as s[0] or s[-1] never build an index.
+
+   The object has one pointer slot for a secondary representation.  It
+   holds NULL, the FSR cache, or a unicode_posindex with the low bit set.  The
+   index then owns the FSR cache pointer.  The slot only changes in this
+   order:
+
+       NULL -> FSR -> index      NULL -> index
+
+   Both caches are published with a compare-and-exchange: a thread that loses
+   a race frees its own work.  There is no lock, because PyUnicode_READ_CHAR()
+   and PyUnicode_DATA() must not detach the thread state or suspend a critical
+   section of the caller.
+
+   Statically allocated strings never get an index (they are single
+   characters), and the low bit of their slot is not a tag. */
+
 #define UNICODE_INDEX_NEAR 64
+
+typedef struct {
+    Py_ssize_t base;            /* byte offset of code point 64*k */
+    unsigned char ofs[16];      /* byte offsets of 64*k + 4*j, from base */
+} unicode_index_entry;
+
+typedef struct {
+    void *fsr;                  /* FSR cache, or NULL */
+    Py_ssize_t *inverse;        /* the entry that contains byte 256*k */
+    unicode_index_entry entries[1];     /* one more than needed: base is
+                                           the size of the string */
+} unicode_posindex;
+
+static inline unicode_posindex *
+unicode_slot_index(PyObject *op, uintptr_t slot)
+{
+    if ((slot & 1) && !_PyASCIIObject_CAST(op)->state.statically_allocated) {
+        return (unicode_posindex *)(slot & ~(uintptr_t)1);
+    }
+    return NULL;
+}
+
+static inline uintptr_t
+unicode_slot_load(PyObject *op)
+{
+    return (uintptr_t)FT_ATOMIC_LOAD_PTR_ACQUIRE(
+        _PyCompactUnicodeObject_CAST(op)->fsr);
+}
 
 /* Return the FSR cache of a UTF-8 string, or NULL.  Never allocates. */
 static inline void *
 unicode_cached_fsr(PyObject *op)
 {
     assert(_PyASCIIObject_CAST(op)->state.utf8_storage);
-    return FT_ATOMIC_LOAD_PTR_ACQUIRE(_PyCompactUnicodeObject_CAST(op)->fsr);
+    uintptr_t slot = unicode_slot_load(op);
+    unicode_posindex *index = unicode_slot_index(op, slot);
+    if (index != NULL) {
+        return FT_ATOMIC_LOAD_PTR_ACQUIRE(index->fsr);
+    }
+    return (void *)slot;
 }
 
-/* Free the FSR cache.  The caller owns the only reference. */
+static inline unicode_posindex *
+unicode_cached_index(PyObject *op)
+{
+    return unicode_slot_index(op, unicode_slot_load(op));
+}
+
+/* Return the size in bytes of the index of a UTF-8 string. */
+static Py_ssize_t
+unicode_index_size(PyObject *op)
+{
+    if (unicode_cached_index(op) == NULL) {
+        return 0;
+    }
+    Py_ssize_t entries = ((PyUnicode_GET_LENGTH(op) + 63) >> 6) + 1;
+    Py_ssize_t blocks = (PyUnicode_UTF8_LENGTH(op) + 255) >> 8;
+    return offsetof(unicode_posindex, entries)
+           + entries * sizeof(unicode_index_entry)
+           + blocks * sizeof(Py_ssize_t);
+}
+
+/* Free the FSR cache and the index.  The caller owns the only reference. */
 static void
 unicode_clear_caches(PyObject *op)
 {
     PyCompactUnicodeObject *u = _PyCompactUnicodeObject_CAST(op);
-    PyMem_Free(u->fsr);
+    unicode_posindex *index = unicode_cached_index(op);
+    if (index != NULL) {
+        PyMem_Free(index->fsr);
+        PyMem_Free(index);
+    }
+    else {
+        PyMem_Free(u->fsr);
+    }
     u->fsr = NULL;
 }
 
@@ -373,7 +460,8 @@ _PyUnicode_CacheState(PyObject *op)
     if (!_PyASCIIObject_CAST(op)->state.utf8_storage) {
         return 0;
     }
-    return unicode_cached_fsr(op) != NULL;
+    return (unicode_cached_fsr(op) != NULL)
+           | ((unicode_cached_index(op) != NULL) << 1);
 }
 
 static inline int
@@ -450,6 +538,133 @@ unicode_utf8_scan(const unsigned char *start, Py_ssize_t size,
     return end - start;
 }
 
+/* Count the code points that start in the `n` bytes before `end`, without
+   a loop.  n < 16, and the 16 bytes before `end` can be read. */
+static inline Py_ssize_t
+unicode_utf8_count_before(const unsigned char *end, Py_ssize_t n)
+{
+#if PY_LITTLE_ENDIAN
+    uint64_t low, high;
+    memcpy(&low, end - 16, 8);
+    memcpy(&high, end - 8, 8);
+    /* Keep the last n bytes: two shifts, because n can be 0. */
+    int high_bits = 4 * (8 - (int)Py_MIN(n, 8));
+    int low_bits = 4 * (8 - (int)Py_MAX(n - 8, 0));
+    high = (unicode_utf8_leads(high) >> high_bits) >> high_bits;
+    low = (unicode_utf8_leads(low) >> low_bits) >> low_bits;
+    return (Py_ssize_t)(((low + high) * 0x0101010101010101ULL) >> 56);
+#else
+    return unicode_utf8_count(end - n, end);
+#endif
+}
+
+static unicode_posindex *
+unicode_index_build(PyObject *op)
+{
+    PyCompactUnicodeObject *u = _PyCompactUnicodeObject_CAST(op);
+    Py_ssize_t length = PyUnicode_GET_LENGTH(op);
+    Py_ssize_t count = (length + 63) >> 6;
+    if ((size_t)count > (PY_SSIZE_T_MAX - sizeof(unicode_posindex))
+                        / sizeof(unicode_index_entry)) {
+        return NULL;
+    }
+    Py_ssize_t size = u->utf8_length;
+    unicode_posindex *index = PyMem_Malloc(
+        offsetof(unicode_posindex, entries)
+        + (count + 1) * sizeof(unicode_index_entry)
+        + ((size + 255) >> 8) * sizeof(Py_ssize_t));
+    if (index == NULL) {
+        return NULL;
+    }
+    index->fsr = NULL;
+    index->inverse = (Py_ssize_t *)&index->entries[count + 1];
+    const unsigned char *start = (const unsigned char *)unicode_utf8_data(op);
+    unicode_index_entry *entry = NULL;
+    /* Record the byte offset of every fourth code point.  `n` is the number
+       of code points before byte `i`.  The unused offsets of the last entry
+       are larger than any offset. */
+#define RECORD(N, OFFSET)                                                   \
+    do {                                                                    \
+        if (((N) & 63) == 0) {                                              \
+            entry = &index->entries[(N) >> 6];                              \
+            entry->base = (OFFSET);                                         \
+            memset(entry->ofs, 0xff, sizeof(entry->ofs));                   \
+        }                                                                   \
+        entry->ofs[((N) >> 2) & 15] =                                       \
+            (unsigned char)((OFFSET) - entry->base);                        \
+    } while (0)
+    Py_ssize_t n = 0, i = 0;
+#if PY_LITTLE_ENDIAN
+    /* Eight bytes at a time: count the bytes that start a code point, and
+       locate one of them only when a multiple of four is crossed. */
+    const uint64_t ones = 0x0101010101010101ULL;
+    for (; i + 8 <= size; i += 8) {
+        uint64_t word;
+        memcpy(&word, start + i, 8);
+        uint64_t lead = ((~word >> 7) | (word >> 6)) & ones;
+        Py_ssize_t count = (Py_ssize_t)((lead * ones) >> 56);
+        Py_ssize_t skip = (4 - (n & 3)) & 3;
+        while (skip < count) {
+            uint64_t rest = lead;
+            for (Py_ssize_t k = 0; k < skip; k++) {
+                rest &= rest - 1;
+            }
+            uint64_t below = ((rest & (~rest + 1)) - 1) & ones;
+            Py_ssize_t offset = i + (Py_ssize_t)((below * ones) >> 56);
+            RECORD(n + skip, offset);
+            skip += 4;
+        }
+        n += count;
+    }
+#endif
+    for (; i < size; i++) {
+        if ((start[i] & 0xc0) != 0x80) {
+            if ((n & 3) == 0) {
+                RECORD(n, i);
+            }
+            n++;
+        }
+    }
+#undef RECORD
+    assert(n == length);
+    (void)length;
+    index->entries[count].base = size;
+    for (Py_ssize_t k = 0, j = 0; k < count; k++) {
+        for (; (j << 8) < index->entries[k + 1].base; j++) {
+            index->inverse[j] = k;
+        }
+    }
+    return index;
+}
+
+/* Return the index, building it if needed.  Return NULL without setting an
+   exception if it cannot be built; callers then scan. */
+static unicode_posindex *
+unicode_get_index(PyObject *op)
+{
+    unicode_posindex *index = unicode_cached_index(op);
+    if (index != NULL ||
+        _PyASCIIObject_CAST(op)->state.statically_allocated) {
+        return index;
+    }
+    index = unicode_index_build(op);
+    if (index == NULL) {
+        return NULL;
+    }
+    void *slot = (void *)unicode_slot_load(op);
+    do {
+        unicode_posindex *other = unicode_slot_index(op, (uintptr_t)slot);
+        if (other != NULL) {
+            PyMem_Free(index);
+            return other;
+        }
+        index->fsr = slot;
+    } while (!_Py_atomic_compare_exchange_ptr(
+                &_PyCompactUnicodeObject_CAST(op)->fsr, &slot,
+                (void *)((uintptr_t)index | 1)));
+    return index;
+}
+
 /* Return the byte offset of code point `index` of a UTF-8 string. */
 static Py_ssize_t
 unicode_utf8_offset(PyObject *op, Py_ssize_t index)
@@ -468,7 +683,20 @@ unicode_utf8_offset(PyObject *op, Py_ssize_t index)
         return index;
     }
     const unsigned char *start = (const unsigned char *)unicode_utf8_data(op);
-    return unicode_utf8_scan(start, size, length, index);
+    unicode_posindex *table = unicode_cached_index(op);
+    if (table == NULL && index > UNICODE_INDEX_NEAR &&
+        length - index > UNICODE_INDEX_NEAR) {
+        table = unicode_get_index(op);
+    }
+    if (table == NULL) {
+        return unicode_utf8_scan(start, size, length, index);
+    }
+    const unicode_index_entry *entry = &table->entries[index >> 6];
+    const unsigned char *p = start + entry->base + entry->ofs[(index >> 2) & 15];
+    for (Py_ssize_t i = index & 3; i > 0; i--) {
+        p += unicode_utf8_width(*p);
+    }
+    return p - start;
 }
 
 /* Return the index of the code point that starts at byte `bytepos`. */
@@ -489,10 +717,33 @@ unicode_utf8_charpos(PyObject *op, Py_ssize_t bytepos)
         return bytepos;
     }
     const unsigned char *start = (const unsigned char *)unicode_utf8_data(op);
-    if (bytepos <= size / 2) {
-        return unicode_utf8_count(start, start + bytepos);
+    unicode_posindex *table = unicode_cached_index(op);
+    if (table == NULL || bytepos < 16) {
+        if (bytepos <= 4 * UNICODE_INDEX_NEAR) {
+            return unicode_utf8_count(start, start + bytepos);
+        }
+        if (size - bytepos <= 4 * UNICODE_INDEX_NEAR) {
+            return length - unicode_utf8_count(start + bytepos, start + size);
+        }
+        table = unicode_get_index(op);
+        if (table == NULL) {
+            return unicode_utf8_count(start, start + bytepos);
+        }
     }
-    return length - unicode_utf8_count(start + bytepos, start + size);
+    /* An entry has at least 64 bytes: at most four steps. */
+    Py_ssize_t k = table->inverse[bytepos >> 8];
+    const unicode_index_entry *entry = &table->entries[k];
+    for (; entry[1].base <= bytepos; entry++) {
+        k++;
+    }
+    /* The last of the 16 offsets that is not after bytepos. */
+    Py_ssize_t relative = bytepos - entry->base;
+    Py_ssize_t j = (entry->ofs[8] <= relative) << 3;
+    j += (entry->ofs[j + 4] <= relative) << 2;
+    j += (entry->ofs[j + 2] <= relative) << 1;
+    j += entry->ofs[j + 1] <= relative;
+    return (k << 6) + (j << 2)
+        + unicode_utf8_count_before(start + bytepos, relative - entry->ofs[j]);
 }
 
 /* The cursor is a byte offset for UTF-8 and a character offset for FSR. */
@@ -590,9 +841,13 @@ _PyUnicode_GetFSROrFatal(PyObject *op)
             &_PyCompactUnicodeObject_CAST(op)->fsr, &other, data)) {
         return data;
     }
-    /* Another thread was faster.  There is no lock, because PyUnicode_DATA()
-       must not detach the thread state or suspend a critical section of the
-       caller. */
+    unicode_posindex *index = unicode_slot_index(op, (uintptr_t)other);
+    if (index != NULL) {
+        other = NULL;
+        if (_Py_atomic_compare_exchange_ptr(&index->fsr, &other, data)) {
+            return data;
+        }
+    }
     PyMem_Free(data);
     return other;
 }
@@ -1276,7 +1531,8 @@ unicode_cannot_contain(PyObject *self, PyObject *substring)
 }
 
 
-/* Locate a code point boundary in the primary UTF-8 data of `owner`. */
+/* Locate a code point boundary in the primary UTF-8 data of `owner`, using
+   the position index. */
 static const unsigned char *
 unicode_utf8_at(PyObject *owner, const char *data, Py_ssize_t size,
                 Py_ssize_t length, Py_ssize_t index)
@@ -1300,7 +1556,8 @@ unicode_utf8_prev(const unsigned char **ptr)
 }
 
 /* Sequential readers scan the primary representation. A UTF-8 string's FSR
-   cache is not used. */
+   cache is not used; unicode_scan_seek() moves the reader with the position
+   index. */
 typedef struct {
     int kind;
     const void *data;
@@ -1346,7 +1603,7 @@ unicode_scan_prev(unicode_scan *reader, Py_ssize_t index)
 }
 
 /* Move a sequential reader of a UTF-8-primary string to a character
-   position. */
+   position, using the position index. */
 static void
 unicode_scan_seek(unicode_scan *reader, PyObject *self, Py_ssize_t position)
 {
@@ -14642,6 +14899,7 @@ unicode_sizeof_impl(PyObject *self)
         if (unicode_cached_fsr(self) != NULL) {
             size += (PyUnicode_GET_LENGTH(self) + 1) * PyUnicode_KIND(self);
         }
+        size += unicode_index_size(self);
     }
     else {
         /* If it is a two-block object, account for base object, and
@@ -14653,7 +14911,8 @@ unicode_sizeof_impl(PyObject *self)
     }
     if (_PyUnicode_HAS_UTF8_MEMORY(self)) {
         size += sizeof(PyCompactUnicodeObject)
-                + PyUnicode_UTF8_LENGTH(self) + 1;
+                + PyUnicode_UTF8_LENGTH(self) + 1
+                + unicode_index_size(unicode_utf8_object(self));
     }
 
     return PyLong_FromSsize_t(size);

@@ -112,6 +112,7 @@ json_input_init(JSONInput *input, PyObject *str)
     return 0;
 }
 
+/* Both conversions use the position index of the string. */
 static Py_ssize_t
 json_character_offset(const JSONInput *input, Py_ssize_t offset)
 {

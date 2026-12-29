@@ -151,7 +151,7 @@ unicode_storage(PyObject *self, PyObject *obj)
     return Py_BuildValue("(iiiin)", utf8, compact, surrogates, cached, size);
 }
 
-/* Bit 0: the FSR cache exists. */
+/* Bit 0: the FSR cache exists; bit 1: the position index exists. */
 static PyObject *
 unicode_cache_state(PyObject *self, PyObject *obj)
 {

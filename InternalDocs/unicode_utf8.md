@@ -13,20 +13,42 @@ sequence, including adjacent high/low surrogates. `has_surrogates` records conte
 not whether the value originated in a surrogateescape decoder. Strict UTF-8
 exports reject these strings. Concatenation never combines surrogate pairs.
 
-## Code point offsets
+## Position index
 
-Code point offsets are converted to byte offsets, and back, by scanning the
-UTF-8 data from the nearer end, eight bytes at a time. Indexing, slicing,
-searches, `PyUnicode_ReadChar()` and `PyUnicode_READ_CHAR()` do not create a FSR.
+Code point offsets are converted to byte offsets with a position index, built
+on first use, modelled on PyPy's. For every 64 code points it stores the byte
+offset of the first one and sixteen one-byte distances, one for every fourth
+code point: 24 bytes per 64 code points on 64-bit builds. `unicode_utf8_offset()`
+(index to byte) is a table lookup and at most three steps. For
+`unicode_utf8_charpos()` (byte to index) the index also stores the number of
+the entry that contains every 256th byte (8 bytes per 256 bytes): the entry of
+a byte offset is that one or one of the next four, and the code point is found
+in its sixteen distances without a loop. The index is not built for positions
+within 64 code points of either end, which are found by scanning, so short
+strings and accesses such as `s[0]`, `s[-1]` or `s[:10]` never build an index.
+Once it exists it is used for every position. ASCII strings need none. If the
+index cannot be allocated the string is scanned; no error is reported.
+
+Indexing, slicing (including stepped slices), searches, counts and prefix or
+suffix matching with `start` or `end`, the returned positions of searches,
+iterator `__setstate__`, `PyUnicode_ReadChar()` and `PyUnicode_READ_CHAR()` use
+the index. None of them creates a FSR.
+
+The object has one pointer slot for a secondary representation. For UTF-8
+storage it holds NULL, the FSR, or the index with the low bit set; the index
+then owns the FSR pointer. The slot only changes NULL -> FSR -> index or
+NULL -> index, with a compare-and-exchange (a thread that loses a race frees its
+own work), and nothing is freed before the object is destroyed, so readers stay
+valid. No lock is taken: `PyUnicode_READ_CHAR()` and `PyUnicode_DATA()` must
+neither detach the thread state nor suspend a critical section of the caller. Use
+`_PyUnicode_CacheState()` to test which caches exist.
 
 ## Fixed-width access
 
 `kind` records the required PEP 393 element width without allocating. `fsr` is
 initially NULL, except for statically allocated Latin-1 singletons, which have a
 static one-byte view. `_PyUnicode_GetFSROrFatal()` allocates a terminated array and
-publishes it only after completion, with a compare-and-exchange (a thread that
-loses a race frees its own work). No lock is taken: `PyUnicode_DATA()` must
-neither detach the thread state nor suspend a critical section of the caller.
+publishes it only after completion, without a lock (see above).
 A published view is retained until destruction.
 
 The FSR is only created for consumers that need a pointer to fixed-width data:
@@ -86,8 +108,9 @@ repetition, padding, zero filling, and tab expansion. Bounded searches translate
 character offsets to byte boundaries; returned indices count code points.
 Suffix operations locate boundaries from the end when that is closer.
 Operations given explicit character offsets (slices, and searches, counts and
-prefix/suffix matching with `start` or `end`) scan the UTF-8 payload to locate the
-boundaries. A UTF-8 string is always
+prefix/suffix matching with `start` or `end`) locate the boundaries with the
+position index, so repeated calls at increasing offsets do not rescan the UTF-8
+payload. A UTF-8 string is always
 processed as UTF-8, whether or not a FSR has been cached; the fixed-width paths
 of those operations only serve FSR-primary strings. Search needles are read
 sequentially or through a UTF-8 view, without materializing their FSR.
@@ -136,7 +159,8 @@ find quotes, escapes and control characters. A string without escapes is then
 created from its bytes in the document with `_PyUnicode_UTF8Slice()`, which
 does not validate them again. Escaping copies unchanged runs in bulk and makes
 a single pass: it reserves the longest possible output for 256 bytes of the
-input at a time. An FSR-primary document is first copied into a UTF-8 string.
+input at a time. Positions in the document are converted with the position
+index; an FSR-primary document is first copied into a UTF-8 string.
 
 The fixed-width Writer fields and `Prepare`, `PrepareKind`, and `InitWithBuffer`
 APIs have been removed. Numeric formatting (including locale grouping),
@@ -190,7 +214,8 @@ change after other threads can see it. A failed strict encoding also leaves the
 copy behind, so code must not read the `utf8` slot directly. A character above
 U+10FFFF, which only a faulty extension can write, raises `SystemError`.
 
-The copy is retained until the string is
+The copy owns the position index, so conversions between indexes and byte
+offsets cost the same as for a UTF-8 string. It is retained until the string is
 destroyed, and `__sizeof__()` includes it.
 
 A write does not update the UTF-8 copy. A construction buffer must therefore not
@@ -199,8 +224,9 @@ be written after it was hashed or passed to `PyUnicode_AsUTF8()`:
 raw `PyUnicode_WRITE()` leaves a stale copy.
 
 `PyCompactUnicodeObject` has the same size as before this change. One pointer
-slot holds the representation that is not primary: the FSR for UTF-8 storage and
-the `utf8` cache for FSR-primary storage.
+slot holds the representation that is not primary: the FSR and/or the position
+index for UTF-8 storage (see above) and the `utf8` cache for FSR-primary
+storage.
 
 The layout and the non-limited direct-access API are incompatible with old
 headers. Extensions using them need rebuilding and error handling updates.
@@ -236,4 +262,6 @@ baseline and modified interpreters.
 Measure UTF-8-only and FSR-materialized memory separately. UTF-8 increases the
 payload size of Latin-1 and BMP-only non-ASCII strings; accessing their FSR adds a
 second payload. ASCII-heavy strings containing a few wide code points may shrink.
-An indexed read away from both ends is linear.
+The first indexed read away from both ends is linear, to build the position
+index (3/8 byte per code point and 1/32 byte per byte); later indexed reads
+use it.

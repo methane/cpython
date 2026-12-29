@@ -125,8 +125,8 @@ PyAPI_FUNC(const char *) _PyUnicode_GetPrimaryUTF8(PyObject *, Py_ssize_t *);
    cached.  Return NULL with an exception set on error. */
 extern const char *_PyUnicode_AsSurrogatepassUTF8(PyObject *, Py_ssize_t *);
 /* Conversions between code point indexes and byte offsets of a string for
-   which _PyUnicode_AsSurrogatepassUTF8() succeeded.  They never use
-   the FSR, and cannot fail.  Byte offsets must be
+   which _PyUnicode_AsSurrogatepassUTF8() succeeded.  They use the position
+   index of the string, never the FSR, and cannot fail.  Byte offsets must be
    code point boundaries.
    Export for '_testinternalcapi' shared extension. */
 PyAPI_FUNC(Py_ssize_t) _PyUnicode_UTF8OffsetFromIndex(PyObject *str,

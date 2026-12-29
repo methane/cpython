@@ -787,6 +787,21 @@ class UTF8StorageTests(unittest.TestCase):
                     self.assertEqual(
                         _testcapi.unicode_cache_state(value) & 1, 0)
 
+    @support.nomemtest
+    def test_readchar_index_allocation_failure(self):
+        # An interior read of a long string builds the position index.
+        # If that allocation fails the string is scanned instead.
+        readchar = _testlimitedcapi.unicode_readchar
+        for text in ('日😀é' * 100, 'é\udcff日' * 100):
+            index = len(text) // 2
+            value = self.make_string(text)
+            self.assertEqual(_testcapi.unicode_cache_state(value), 0)
+            ch = _testcapi.call_with_nomemory(0, 1, readchar, value, index)
+            self.assertEqual(ch, ord(text[index]))
+            self.assertEqual(_testcapi.unicode_cache_state(value), 0)
+            self.assertEqual(readchar(value, index), ord(text[index]))
+            self.assertEqual(_testcapi.unicode_cache_state(value), 2)
+
     def test_write_apis_abort_on_utf8_storage(self):
         for mode, cached in ((0, False), (1, False), (1, True),
                              (2, False), (2, True), (3, False), (3, True)):
@@ -1678,6 +1693,80 @@ class UTF8StorageTests(unittest.TestCase):
             self.check(lambda s: self.assertRaises(decimal.InvalidOperation, Decimal, s),
                        text, None)
         self.check(decimal.Context().create_decimal, '１２.٥', Decimal('12.5'))
+
+    def test_position_index(self):
+        # Code point offsets of a long non-ASCII string are resolved with a
+        # position index.  The FSR is never needed for them.
+        chars = ['a', 'é', '日', '😀', '\udcff', '\0', ' ']
+        rng = random.Random(1234)
+        findchar = _testlimitedcapi.unicode_findchar
+        for length in (1, 63, 64, 65, 128, 129, 130, 257, 1000, 4099):
+            text = ''.join(rng.choices(chars, k=length - 1)) + '日'
+            model = list(text)
+            with self.subTest(length=length):
+                value = self.make_string(text)
+                self.assertEqual(_testcapi.unicode_cache_state(value), 0)
+                # Positions near either end are found by scanning.
+                for i in range(min(length, 64)):
+                    self.assertEqual(value[i], model[i])
+                    self.assertEqual(value[-1 - i], model[-1 - i])
+                self.assertEqual(value[:10], text[:10])
+                self.assertEqual(value[-10:], text[-10:])
+                self.assertEqual(_testcapi.unicode_cache_state(value), 0)
+                for i in range(length):
+                    self.assertEqual(value[i], model[i])
+                self.assertEqual(_testcapi.unicode_cache_state(value),
+                                 2 if length > 129 else 0)
+                for _ in range(200):
+                    i = rng.randrange(length + 1)
+                    j = rng.randrange(length + 1)
+                    step = rng.choice((1, 2, 3, -1, -5))
+                    self.assertEqual(value[i:j], ''.join(model[i:j]))
+                    self.assertEqual(value[i:j:step],
+                                     ''.join(model[i:j:step]))
+                    sub = ''.join(model[i:i + 2])
+                    self.assertEqual(value.find(sub, i), i)
+                    self.assertEqual(value.find(sub, j), text.find(sub, j))
+                    self.assertEqual(value.rfind(sub, i, j),
+                                     text.rfind(sub, i, j))
+                    self.assertEqual(value.count(sub, i, j),
+                                     text.count(sub, i, j))
+                    self.assertEqual(value.startswith(sub, i), True)
+                    self.assertEqual(value.endswith(sub, j, i + 2),
+                                     j <= i or not sub)
+                    it = iter(value)
+                    it.__setstate__(i)
+                    self.assertEqual(''.join(it), ''.join(model[i:]))
+                # The byte offset of a match is converted back.
+                for i in range(length):
+                    ch = ord(model[i])
+                    self.assertEqual(findchar(value, ch, i, length, 1), i)
+                    self.assertEqual(findchar(value, ch, 0, i + 1, -1), i)
+                self.assertEqual(_testcapi.unicode_cache_state(value) & 1, 0)
+
+    def test_position_index_and_fsr(self):
+        # The two caches can be created in either order and share one slot.
+        text = 'aé日😀' * 100
+        for index_first in (False, True):
+            with self.subTest(index_first=index_first):
+                value = self.make_string(text)
+                size = value.__sizeof__()
+                if index_first:
+                    self.assertEqual(value[200], text[200])
+                    self.assertEqual(_testcapi.unicode_cache_state(value), 2)
+                _testcapi.unicode_materialize_fsr(value)
+                if not index_first:
+                    self.assertEqual(_testcapi.unicode_cache_state(value), 1)
+                    self.assertEqual(value.find('日', 201), text.find('日', 201))
+                self.assertEqual(_testcapi.unicode_cache_state(value), 3)
+                self.assertEqual(value[200], text[200])
+                self.assertEqual(value[150:250], text[150:250])
+                # 400 code points, 1000 bytes
+                index_size = (struct.calcsize('2P')
+                              + 8 * struct.calcsize('n16B')
+                              + 4 * struct.calcsize('n'))
+                self.assertEqual(value.__sizeof__(),
+                                 size + index_size + 4 * (len(text) + 1))
 
     def test_utf8_offsets_and_slices(self):
         # _PyUnicode_UTF8OffsetFromIndex(), _PyUnicode_UTF8IndexFromOffset()

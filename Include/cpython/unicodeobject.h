@@ -146,7 +146,8 @@ typedef struct {
     Py_ssize_t utf8_length;     /* Number of bytes in utf8, excluding the
                                  * terminating \0. */
     /* The representation that is not the primary one:
-       - UTF-8 storage: the lazily allocated FSR;
+       - UTF-8 storage: NULL, the lazily allocated FSR, or the position
+         index (with the low bit set), which then owns the FSR pointer;
        - FSR storage: NULL, or the payload of a compact UTF-8 string object
          owned by this string, possibly with surrogatepass.  Never store
          another pointer here.  (ASCII: the same pointer as data.any.)
@@ -266,9 +267,9 @@ static inline void* _PyUnicode_NONCOMPACT_DATA(PyObject *op) {
 PyAPI_FUNC(void*) PyUnicode_DATA(PyObject *op);
 
 /* Report the caches of a UTF-8 string without creating any:
-   bit 0 is the FSR cache. */
+   bit 0 is the FSR cache, bit 1 is the position index. */
 PyAPI_FUNC(int) _PyUnicode_CacheState(PyObject *op);
-/* Read a character of a UTF-8 string without creating the FSR. */
+/* Read a character of a UTF-8 string through its position index. */
 PyAPI_FUNC(Py_UCS4) _PyUnicode_ReadCharIndexed(PyObject *op, Py_ssize_t index);
 PyAPI_FUNC(void*) _PyUnicode_GetFSROrFatal(PyObject *op);
 PyAPI_FUNC(int) _PyUnicode_EqualUTF8(PyObject *left, PyObject *right);
@@ -403,7 +404,7 @@ static inline Py_UCS4 PyUnicode_READ_CHAR(PyObject *unicode, Py_ssize_t index)
     assert(index <= PyUnicode_GET_LENGTH(unicode));
 
     if (_PyASCIIObject_CAST(unicode)->state.utf8_storage) {
-        /* Does not create the FSR. */
+        /* Uses the position index; does not create the FSR. */
         return _PyUnicode_ReadCharIndexed(unicode, index);
     }
     kind = PyUnicode_KIND(unicode);
