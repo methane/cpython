@@ -43,6 +43,22 @@ valid. No lock is taken: `PyUnicode_READ_CHAR()` and `PyUnicode_DATA()` must
 neither detach the thread state nor suspend a critical section of the caller. Use
 `_PyUnicode_CacheState()` to test which caches exist.
 
+The `re` module does not create a FSR either. `_sre` has two engines, the
+instantiations of `sre_lib.h`. ASCII strings and bytes-like objects are matched
+by the UCS1 engine. Every other string is matched by the UTF-8 engine, whose
+positions are byte offsets of code point boundaries and which decodes the
+characters it reads. An FSR-primary subject is encoded once, by the first
+match, and its UTF-8 copy is kept (see
+[Construction and compatibility](#construction-and-compatibility)).
+Code point indexes are converted at the Python boundary only, with
+the position index: `pos` and `endpos` when a search starts
+(`_PyUnicode_UTF8OffsetFromIndex()`), and the positions returned by
+`Match.start()`, `end()`, `span()` and `regs`
+(`_PyUnicode_UTF8IndexFromOffset()`). A `Match` of the UTF-8 engine keeps byte
+offsets and converts them lazily: most matches are only used to get substrings,
+which are sliced by byte offsets (`_PyUnicode_UTF8Slice()`). Inside the engine
+only distances of more than 8 characters, as in `.{100}`, use the index.
+
 ## Fixed-width access
 
 `kind` records the required PEP 393 element width without allocating. `fsr` is
@@ -69,8 +85,8 @@ the Limited API), without depending on the object's layout:
 * `_PyUnicode_Export(str, formats, &view)` returns an already available format,
   with UTF-8 preferred over FSR whenever requested. It never materializes or
   converts a representation. A matching UTF-8 cache on an FSR-primary object
-  counts as available; hashing such an object can therefore change the selected
-  format. Unsupported requests raise `BufferError`.
+  counts as available; hashing such an object, or matching it with `re`, can
+  therefore change the selected format. Unsupported requests raise `BufferError`.
 * `_PyUnicodeUTF8View_Init(&view, str)` retains existing UTF-8 storage or owns a
   temporary surrogatepass encoding of an FSR-only string. It never fills the
   string's UTF-8 cache. Clear releases the owner and invalidates the pointer.
@@ -206,8 +222,8 @@ object of a write and must only target a `PyUnicode_New()` construction buffer.
 The `utf8` cache of a non-ASCII FSR-primary string points to the payload of a
 compact UTF-8 string object, its UTF-8 copy, which only the string refers to.
 `_PyUnicode_AsSurrogatepassUTF8()` creates it on first use, under the critical
-section of the string; `hash()`, `PyUnicode_AsUTF8()` and
-`PyUnicode_AsUTF8AndSize()` share it. It is surrogatepass data like the
+section of the string; `hash()`, `PyUnicode_AsUTF8()`,
+`PyUnicode_AsUTF8AndSize()` and `re` share it. It is surrogatepass data like the
 primary storage: the strict functions check the `has_surrogates` flag of the
 copy. The flag of the string itself is not used, because its state must not
 change after other threads can see it. A failed strict encoding also leaves the
@@ -216,12 +232,14 @@ U+10FFFF, which only a faulty extension can write, raises `SystemError`.
 
 The copy owns the position index, so conversions between indexes and byte
 offsets cost the same as for a UTF-8 string. It is retained until the string is
-destroyed, and `__sizeof__()` includes it.
+destroyed, and `__sizeof__()` includes it. The first match of `re` therefore
+encodes the whole subject even if it only looks at the first characters.
 
 A write does not update the UTF-8 copy. A construction buffer must therefore not
-be written after it was hashed or passed to `PyUnicode_AsUTF8()`:
-`PyUnicode_WriteChar()` and the other write functions raise `SystemError`, and a
-raw `PyUnicode_WRITE()` leaves a stale copy.
+be written after it was hashed, passed to `PyUnicode_AsUTF8()`, or used as the
+subject, pattern or template of `re`: `PyUnicode_WriteChar()` and the other
+write functions raise `SystemError`, and a raw `PyUnicode_WRITE()` leaves a stale
+copy.
 
 `PyCompactUnicodeObject` has the same size as before this change. One pointer
 slot holds the representation that is not primary: the FSR and/or the position

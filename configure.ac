@@ -2503,7 +2503,7 @@ then
       dnl Exclude functions containing computed gotos.
       dnl TODO this may be fixed in LLVM 20.x via https://github.com/llvm/llvm-project/pull/120267.
       dnl GCC's LTO creates .lto_priv.0 clones of these functions.
-      [-skip-funcs=_PyEval_EvalFrameDefault,sre_ucs1_match/1,sre_ucs2_match/1,sre_ucs4_match/1,sre_ucs1_match.lto_priv.0/1,sre_ucs2_match.lto_priv.0/1,sre_ucs4_match.lto_priv.0/1]
+      [-skip-funcs=_PyEval_EvalFrameDefault,sre_ucs1_match/1,sre_utf8_match/1,sre_ucs1_match.lto_priv.0/1,sre_utf8_match.lto_priv.0/1]
     ")]
   )
 fi

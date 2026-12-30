@@ -136,6 +136,10 @@ PyAPI_FUNC(Py_ssize_t) _PyUnicode_UTF8IndexFromOffset(PyObject *str,
 /* Return str[start:end], with start and end given as byte offsets. */
 PyAPI_FUNC(PyObject *) _PyUnicode_UTF8Slice(PyObject *str, Py_ssize_t start,
                                             Py_ssize_t end);
+/* Return a pointer to the first (direction > 0) or last occurrence of the
+   UTF-8 encoded character x[0:m] in the UTF-8 data s[0:n], or NULL. */
+extern const char *_PyUnicode_UTF8FindChar(
+    const char *s, Py_ssize_t n, const char *x, Py_ssize_t m, int direction);
 PyAPI_FUNC(int) _PyUnicodeWriter_WriteUTF8(_PyUnicodeWriter *, const char *,
                                       Py_ssize_t, Py_ssize_t);
 /* Input is validated UTF-8/surrogatepass, with its code point count. */

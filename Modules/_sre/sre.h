@@ -89,7 +89,17 @@ typedef struct {
     Py_buffer buffer;
     Py_ssize_t pos, endpos;
     int isbytes;
-    int charsize; /* character size */
+    int utf8; /* non-ASCII string: all pointers are byte positions of
+                 character boundaries (see the comment about the UTF-8
+                 engine in sre.c) */
+    /* UTF-8 only: the last position whose character index was looked up (or
+       NULL) and its index (see sre_utf8_skip_far()) */
+    const void *known_ptr;
+    Py_ssize_t known_index;
+    /* UTF-8 only: 0 if the last SRE(count) is known to have matched maxcount
+       characters.  Otherwise maxcount minus the number of characters matched,
+       or maxcount if they were not counted. */
+    Py_ssize_t count_left;
     int match_all;
     int must_advance;
     int debug;
