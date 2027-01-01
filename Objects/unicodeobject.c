@@ -2224,6 +2224,23 @@ utf8_rfind_char(const Py_UCS1 *s, Py_ssize_t n, const Py_UCS1 *x, Py_ssize_t m)
     return NULL;
 }
 
+const char *
+_PyUnicode_UTF8FindChar(const char *s, Py_ssize_t n,
+                        const char *x, Py_ssize_t m, int direction)
+{
+    const Py_UCS1 *p = (const Py_UCS1 *)s, *q = (const Py_UCS1 *)x;
+    if (m == 1) {
+        Py_ssize_t pos = direction > 0 ? ucs1lib_find_char(p, n, q[0])
+                                       : ucs1lib_rfind_char(p, n, q[0]);
+        return pos < 0 ? NULL : s + pos;
+    }
+    if (n < m) {
+        return NULL;
+    }
+    return (const char *)(direction > 0 ? utf8_find_char(p, n, q, m)
+                                        : utf8_rfind_char(p, n, q, m));
+}
+
 /* Search of UTF-8 data: one non-ASCII character is searched with the
    functions above, anything else as bytes. */
 static inline Py_ALWAYS_INLINE Py_ssize_t

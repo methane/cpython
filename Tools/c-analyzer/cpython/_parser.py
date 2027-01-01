@@ -283,7 +283,7 @@ MACROS = format_tsv_lines([
 
     # others
     ('Modules/_sre/sre_lib.h', 'LOCAL(type)', 'static inline type'),
-    ('Modules/_sre/sre_lib.h', 'SRE(F)', 'sre_ucs2_##F'),
+    ('Modules/_sre/sre_lib.h', 'SRE(F)', 'sre_ucs1_##F'),
     ('Include/internal/pycore_crossinterp_data_registry.h', 'Py_CORE_CROSSINTERP_DATA_REGISTRY_H', '1'),
 ])
 

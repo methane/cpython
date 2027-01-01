@@ -170,7 +170,12 @@ static unsigned int sre_upper_locale(unsigned int ch)
 #define SRE_UNI_IS_SPACE(ch) Py_UNICODE_ISSPACE(ch)
 #define SRE_UNI_IS_LINEBREAK(ch) Py_UNICODE_ISLINEBREAK(ch)
 #define SRE_UNI_IS_ALNUM(ch) Py_UNICODE_ISALNUM(ch)
-#define SRE_UNI_IS_WORD(ch) (SRE_UNI_IS_ALNUM(ch) || (ch) == '_')
+static inline Py_ALWAYS_INLINE int
+sre_uni_isword(Py_UCS4 ch)
+{
+    return SRE_UNI_IS_ALNUM(ch) || ch == '_';
+}
+#define SRE_UNI_IS_WORD(ch) sre_uni_isword(ch)
 #define SRE_UNI_IS_ALPHA(ch) Py_UNICODE_ISALPHA(ch)
 #define SRE_UNI_IS_LOWER(ch) Py_UNICODE_ISLOWER(ch)
 #define SRE_UNI_IS_UPPER(ch) Py_UNICODE_ISUPPER(ch)
@@ -512,22 +517,252 @@ repeat_pool_clear(SRE_STATE *state)
 /* generate 8-bit version */
 
 #define SRE_CHAR Py_UCS1
-#define SIZEOF_SRE_CHAR 1
 #define SRE(F) sre_ucs1_##F
 #include "sre_lib.h"
 
-/* generate 16-bit unicode version */
+/* UTF-8 version, for non-ASCII strings.
 
-#define SRE_CHAR Py_UCS2
-#define SIZEOF_SRE_CHAR 2
-#define SRE(F) sre_ucs2_##F
-#include "sre_lib.h"
+   The string is valid UTF-8, except that lone surrogates are encoded
+   too (as with the "surrogatepass" error handler).  All positions
+   (state->beginning, start, ptr, end and mark[]) are pointers to the
+   first byte of a character, or to the end of the string (except the
+   local ptr of SRE(match) after `ptr--` in REPEAT_ONE; see SRE_TAIL_SEEK
+   in sre_lib.h). */
 
-/* generate 32-bit unicode version */
+/* Number of bytes of the character which starts with the byte lead. */
+static inline Py_ALWAYS_INLINE int
+sre_utf8_width(Py_UCS1 lead)
+{
+    return "\1\1\1\1\1\1\1\1\1\1\1\1\2\2\3\4"[lead >> 4];
+}
 
-#define SRE_CHAR Py_UCS4
-#define SIZEOF_SRE_CHAR 4
-#define SRE(F) sre_ucs4_##F
+/* Decode the character at p and return the position of the next one. */
+static inline Py_ALWAYS_INLINE const Py_UCS1 *
+sre_utf8_next(const Py_UCS1 *p, Py_UCS4 *pch)
+{
+    Py_UCS4 ch = p[0];
+    if (ch < 0x80) {
+        *pch = ch;
+        return p + 1;
+    }
+    /* the marker bits of all bytes are subtracted together */
+    if (ch < 0xe0) {
+        *pch = (ch << 6) + p[1] - ((0xc0 << 6) + 0x80);
+        return p + 2;
+    }
+    if (ch < 0xf0) {
+        *pch = (ch << 12) + (p[1] << 6) + p[2] -
+               ((0xe0 << 12) + (0x80 << 6) + 0x80);
+        return p + 3;
+    }
+    *pch = (ch << 18) + (p[1] << 12) + (p[2] << 6) + p[3] -
+           ((0xf0 << 18) + (0x80 << 12) + (0x80 << 6) + 0x80);
+    return p + 4;
+}
+
+static inline Py_ALWAYS_INLINE Py_UCS4
+sre_utf8_decode(const Py_UCS1 *p)
+{
+    Py_UCS4 ch;
+    (void)sre_utf8_next(p, &ch);
+    return ch;
+}
+
+static inline Py_ALWAYS_INLINE const Py_UCS1 *
+sre_utf8_prev(const Py_UCS1 *p)
+{
+    do {
+        p--;
+    } while ((signed char)*p < -0x40);  /* continuation byte: 0x80-0xbf */
+    return p;
+}
+
+/* Number of bytes of the code point ch (ch <= 0x10ffff). */
+static inline int
+sre_utf8_cplen(Py_UCS4 ch)
+{
+    return ch < 0x80 ? 1 : ch < 0x800 ? 2 : ch < 0x10000 ? 3 : 4;
+}
+
+/* Distances in characters: the limit of (?s).{n}, the minimum of
+   a repetition, the width of a lookbehind.  Up to SRE_UTF8_WALK_MAX
+   characters are walked; a longer distance is converted with the position
+   index of the string. */
+#define SRE_UTF8_WALK_MAX 8
+
+static Py_NO_INLINE const Py_UCS1 *
+sre_utf8_skip_far(SRE_STATE *state, const Py_UCS1 *ptr, Py_ssize_t n)
+{
+    const Py_UCS1 *beginning = (const Py_UCS1 *)state->beginning;
+    const Py_UCS1 *p = (const Py_UCS1 *)state->known_ptr;
+    if (p != NULL && p <= ptr && ptr - p <= 16) {
+        /* a search usually asks again at the next position */
+        for (; p < ptr; p += sre_utf8_width(*p)) {
+            state->known_index++;
+        }
+    }
+    else {
+        state->known_index = _PyUnicode_UTF8IndexFromOffset(state->string,
+                                                            ptr - beginning);
+    }
+    state->known_ptr = ptr;
+    n += state->known_index;
+    if (n < 0 || n > state->endpos) {
+        return NULL;
+    }
+    return beginning + _PyUnicode_UTF8OffsetFromIndex(state->string, n);
+}
+
+/* Return the position n characters after ptr (before ptr if n < 0), or
+   NULL if it is not in [state->beginning, state->end]. */
+static inline Py_ALWAYS_INLINE const Py_UCS1 *
+sre_utf8_skip(SRE_STATE *state, const Py_UCS1 *ptr, Py_ssize_t n)
+{
+    const Py_UCS1 *beginning = (const Py_UCS1 *)state->beginning;
+    const Py_UCS1 *end = (const Py_UCS1 *)state->end;
+    if (n > end - ptr || -n > ptr - beginning) {
+        /* a character is at least one byte */
+        return NULL;
+    }
+    if (n > SRE_UTF8_WALK_MAX || n < -SRE_UTF8_WALK_MAX) {
+        return sre_utf8_skip_far(state, ptr, n);
+    }
+    for (; n > 0 && ptr < end; n--) {
+        ptr += sre_utf8_width(*ptr);
+    }
+    for (; n < 0 && ptr > beginning; n++) {
+        ptr = sre_utf8_prev(ptr);
+    }
+    return n == 0 ? ptr : NULL;
+}
+
+/* Find the first occurrence of buf[0:len] (two or more encoded
+   characters) in ptr[0:end-ptr].  One byte of buf is searched with
+   memchr() and the other bytes are compared.  The search starts with
+   the last byte, which is usually the most variable one, and switches
+   to another byte if there are too many false positives. */
+static inline const Py_UCS1 *
+sre_utf8_find(const Py_UCS1 *ptr, const Py_UCS1 *end,
+              const Py_UCS1 *buf, Py_ssize_t len)
+{
+    assert(len > 1);
+    Py_ssize_t k = len - 1;
+    Py_ssize_t misses = 0;
+    const Py_UCS1 *start = ptr;
+    while (end - ptr >= len) {
+        /* candidates are ptr, ptr+1, ..., end-len */
+        const Py_UCS1 *p = memchr(ptr + k, buf[k], end - ptr - len + 1);
+        if (p == NULL) {
+            return NULL;
+        }
+        p -= k;
+        Py_ssize_t j = 0;
+        while (j < len && p[j] == buf[j]) {
+            j++;
+        }
+        if (j == len) {
+            return p;
+        }
+        ptr = p + 1;
+        if (++misses >= 8 && misses * 64 > ptr - start) {
+            /* more than one false positive per 64 bytes */
+            k = k ? k - 1 : len - 1;
+            misses = 0;
+            start = ptr;
+        }
+    }
+    return NULL;
+}
+
+/* Find the first occurrence of buf[0:len], one encoded character, in
+   ptr[0:end-ptr]. */
+static inline const Py_UCS1 *
+sre_utf8_find_char(const Py_UCS1 *ptr, const Py_UCS1 *end,
+                   const Py_UCS1 *buf, Py_ssize_t len)
+{
+    if (len == 1) {
+        return memchr(ptr, buf[0], end - ptr);
+    }
+    return (const Py_UCS1 *)_PyUnicode_UTF8FindChar(
+        (const char *)ptr, end - ptr, (const char *)buf, len, 1);
+}
+
+/* Find the first occurrence of the character ch in ptr[0:end-ptr]. */
+static Py_NO_INLINE const Py_UCS1 *
+sre_utf8_find_literal(const Py_UCS1 *ptr, const Py_UCS1 *end, Py_UCS4 ch)
+{
+    Py_UCS1 buf[4];
+    if (ch > 0x10ffff) {
+        return NULL;            /* not a code point: cannot match */
+    }
+    return sre_utf8_find_char(ptr, end, buf,
+                              _PyUnicode_WriteUTF8Char(buf, ch) - buf);
+}
+
+/* Return the last position p in [low, ptr] where the character chr starts
+   and ends at or before end, or NULL.  low <= ptr <= end; ptr does not
+   need to be a character boundary. */
+static inline const Py_UCS1 *
+sre_utf8_rfind_char(const Py_UCS1 *low, const Py_UCS1 *ptr,
+                    const Py_UCS1 *end, Py_UCS4 chr)
+{
+    Py_UCS1 buf[4] = {(Py_UCS1)chr};
+    Py_ssize_t len = 1;
+    if (chr >= 0x80) {
+        if (ptr < end) {
+            /* the character which contains the byte at ptr */
+            const Py_UCS1 *p = sre_utf8_prev(ptr + 1);
+            if (sre_utf8_decode(p) == chr) {
+                return p;
+            }
+        }
+        if (chr > 0x10ffff) {
+            return NULL;            /* not a code point: cannot match */
+        }
+        len = _PyUnicode_WriteUTF8Char(buf, chr) - buf;
+    }
+    return (const Py_UCS1 *)_PyUnicode_UTF8FindChar(
+        (const char *)low, (end - ptr >= len ? ptr + len : end) - low,
+        (const char *)buf, len, -1);
+}
+
+/* True if the set can only contain ASCII characters. */
+static int
+sre_utf8_charset_is_ascii(const SRE_CODE *set)
+{
+    for (;;) {
+        switch (*set++) {
+        case SRE_OP_FAILURE:
+            return 1;
+        case SRE_OP_LITERAL:
+            if (set[0] >= 0x80) {
+                return 0;
+            }
+            set++;
+            break;
+        case SRE_OP_RANGE:
+            if (set[1] >= 0x80) {
+                return 0;
+            }
+            set += 2;
+            break;
+        case SRE_OP_CHARSET:
+            for (size_t i = 128/SRE_CODE_BITS; i < 256/SRE_CODE_BITS; i++) {
+                if (set[i]) {
+                    return 0;
+                }
+            }
+            set += 256/SRE_CODE_BITS;
+            break;
+        default:
+            return 0;
+        }
+    }
+}
+
+#define SRE_UTF8 1
+#define SRE_CHAR Py_UCS1
+#define SRE(F) sre_utf8_##F
 #include "sre_lib.h"
 
 /* -------------------------------------------------------------------- */
@@ -662,22 +897,26 @@ state_reset(SRE_STATE* state)
     data_stack_dealloc(state);
 }
 
+/* Return true if string is matched by the UTF-8 engine: a non-ASCII str. */
+static inline int
+string_is_utf8(PyObject *string)
+{
+    return PyUnicode_Check(string) && !PyUnicode_IS_ASCII(string);
+}
+
 static const void*
 getstring(PyObject* string, Py_ssize_t* p_length,
-          int* p_isbytes, int* p_charsize,
-          Py_buffer *view)
+          int* p_isbytes, Py_buffer *view)
 {
-    /* given a python object, return a data pointer, a length (in
-       characters), and a character size.  return NULL if the object
-       is not a string (or not compatible) */
+    /* given a python object, return a data pointer and a length in
+       bytes: a str is encoded to UTF-8 (see string_is_utf8()).  return
+       NULL if the object is not a string (or not compatible) */
 
     /* Unicode objects do not support the buffer API. So, get the data
        directly instead. */
     if (PyUnicode_Check(string)) {
-        *p_length = PyUnicode_GET_LENGTH(string);
-        *p_charsize = PyUnicode_KIND(string);
         *p_isbytes = 0;
-        return PyUnicode_DATA(string);
+        return _PyUnicode_AsSurrogatepassUTF8(string, p_length);
     }
 
     /* get pointer to byte string buffer */
@@ -688,7 +927,6 @@ getstring(PyObject* string, Py_ssize_t* p_length,
     }
 
     *p_length = view->len;
-    *p_charsize = 1;
     *p_isbytes = 1;
 
     if (view->buf == NULL) {
@@ -707,7 +945,7 @@ state_init(SRE_STATE* state, PatternObject* pattern, PyObject* string,
     /* prepare state object */
 
     Py_ssize_t length;
-    int isbytes, charsize;
+    int isbytes;
     const void* ptr;
 
     memset(state, 0, sizeof(SRE_STATE));
@@ -727,7 +965,7 @@ state_init(SRE_STATE* state, PatternObject* pattern, PyObject* string,
     state->lastindex = -1;
 
     state->buffer.buf = NULL;
-    ptr = getstring(string, &length, &isbytes, &charsize, &state->buffer);
+    ptr = getstring(string, &length, &isbytes, &state->buffer);
     if (!ptr)
         goto err;
 
@@ -742,6 +980,11 @@ state_init(SRE_STATE* state, PatternObject* pattern, PyObject* string,
         goto err;
     }
 
+    state->utf8 = string_is_utf8(string);
+    if (state->utf8) {
+        length = PyUnicode_GET_LENGTH(string);
+    }
+
     /* adjust boundaries */
     if (start < 0)
         start = 0;
@@ -754,7 +997,6 @@ state_init(SRE_STATE* state, PatternObject* pattern, PyObject* string,
         end = length;
 
     state->isbytes = isbytes;
-    state->charsize = charsize;
     state->match_all = 0;
     state->must_advance = 0;
     state->save_marks = 0;
@@ -762,12 +1004,16 @@ state_init(SRE_STATE* state, PatternObject* pattern, PyObject* string,
 
     state->beginning = ptr;
 
-    state->start = (void*) ((char*) ptr + start * state->charsize);
-    state->end = (void*) ((char*) ptr + end * state->charsize);
-
     state->string = Py_NewRef(string);
     state->pos = start;
     state->endpos = end;
+
+    if (state->utf8) {
+        start = _PyUnicode_UTF8OffsetFromIndex(string, start);
+        end = _PyUnicode_UTF8OffsetFromIndex(string, end);
+    }
+    state->start = (void*) ((char*) ptr + start);
+    state->end = (void*) ((char*) ptr + end);
 
 #ifdef Py_DEBUG
     state->fail_after_count = pattern->fail_after_count;
@@ -802,7 +1048,7 @@ state_fini(SRE_STATE* state)
 
 /* calculate offset from start of string */
 #define STATE_OFFSET(state, member)\
-    (((char*)(member) - (char*)(state)->beginning) / (state)->charsize)
+    ((char*)(member) - (char*)(state)->beginning)
 
 LOCAL(PyObject*)
 getslice(int isbytes, const void *ptr,
@@ -815,6 +1061,10 @@ getslice(int isbytes, const void *ptr,
         }
         return PyBytes_FromStringAndSize(
                 (const char *)ptr + start, end - start);
+    }
+    else if (string_is_utf8(string)) {
+        /* start and end are byte offsets */
+        return _PyUnicode_UTF8Slice(string, start, Py_MAX(start, end));
     }
     else {
         return PyUnicode_Substring(string, start, end);
@@ -922,23 +1172,17 @@ sre_match(SRE_STATE* state, SRE_CODE* pattern)
     if (state->ptr > state->end) {
         return 0;
     }
-    if (state->charsize == 1)
-        return sre_ucs1_match(state, pattern, 1);
-    if (state->charsize == 2)
-        return sre_ucs2_match(state, pattern, 1);
-    assert(state->charsize == 4);
-    return sre_ucs4_match(state, pattern, 1);
+    if (state->utf8)
+        return sre_utf8_match(state, pattern, 1);
+    return sre_ucs1_match(state, pattern, 1);
 }
 
 LOCAL(Py_ssize_t)
 sre_search(SRE_STATE* state, SRE_CODE* pattern)
 {
-    if (state->charsize == 1)
-        return sre_ucs1_search(state, pattern);
-    if (state->charsize == 2)
-        return sre_ucs2_search(state, pattern);
-    assert(state->charsize == 4);
-    return sre_ucs4_search(state, pattern);
+    if (state->utf8)
+        return sre_utf8_search(state, pattern);
+    return sre_ucs1_search(state, pattern);
 }
 
 /*[clinic input]
@@ -1318,7 +1562,7 @@ _sre_SRE_Pattern_split_impl(PatternObject *self, PyObject *string,
 
     /* get segment following last match (even if empty) */
     item = getslice(state.isbytes, state.beginning,
-        string, STATE_OFFSET(&state, last), state.endpos
+        string, STATE_OFFSET(&state, last), STATE_OFFSET(&state, state.end)
         );
     if (!item)
         goto error;
@@ -1413,7 +1657,7 @@ pattern_subx(_sremodulestate* module_state,
     Py_ssize_t status;
     Py_ssize_t n;
     Py_ssize_t i, b, e;
-    int isbytes, charsize;
+    int isbytes;
     enum {LITERAL, TEMPLATE, CALLABLE} filter_type;
     Py_buffer view;
 
@@ -1425,12 +1669,9 @@ pattern_subx(_sremodulestate* module_state,
         /* if not callable, check if it's a literal string */
         int literal;
         view.buf = NULL;
-        ptr = getstring(ptemplate, &n, &isbytes, &charsize, &view);
+        ptr = getstring(ptemplate, &n, &isbytes, &view);
         if (ptr) {
-            if (charsize == 1)
-                literal = memchr(ptr, '\\', n) == NULL;
-            else
-                literal = PyUnicode_FindChar(ptemplate, '\\', 0, n, 1) == -1;
+            literal = memchr(ptr, '\\', n) == NULL;
         } else {
             PyErr_Clear();
             literal = 0;
@@ -1539,9 +1780,9 @@ pattern_subx(_sremodulestate* module_state,
     }
 
     /* get segment following last match */
-    if (i < state.endpos) {
+    if (i < STATE_OFFSET(&state, state.end)) {
         item = getslice(state.isbytes, state.beginning,
-                        string, i, state.endpos);
+                        string, i, STATE_OFFSET(&state, state.end));
         if (!item)
             goto error;
         status = _PyList_AppendTakeRef((PyListObject *)list, item);
@@ -1844,11 +2085,9 @@ _sre_compile_impl(PyObject *module, PyObject *pattern, int flags,
     }
     else {
         Py_ssize_t p_length;
-        int charsize;
         Py_buffer view;
         view.buf = NULL;
-        if (!getstring(pattern, &p_length, &self->isbytes,
-                       &charsize, &view)) {
+        if (!getstring(pattern, &p_length, &self->isbytes, &view)) {
             Py_DECREF(self);
             return NULL;
         }
@@ -2535,7 +2774,7 @@ static PyObject*
 match_getslice_by_index(MatchObject* self, Py_ssize_t index, PyObject* def)
 {
     Py_ssize_t length;
-    int isbytes, charsize;
+    int isbytes;
     Py_buffer view;
     PyObject *result;
     const void* ptr;
@@ -2549,7 +2788,7 @@ match_getslice_by_index(MatchObject* self, Py_ssize_t index, PyObject* def)
         return Py_NewRef(def);
     }
 
-    ptr = getstring(self->string, &length, &isbytes, &charsize, &view);
+    ptr = getstring(self->string, &length, &isbytes, &view);
     if (ptr == NULL)
         return NULL;
 
@@ -2608,6 +2847,19 @@ match_getslice(MatchObject* self, PyObject* index, PyObject* def)
     }
 
     return match_getslice_by_index(self, i, def);
+}
+
+/* Return mark[i] as a character index (-1 if the group is undefined).
+   The marks of a match of the UTF-8 engine are byte offsets, converted on
+   demand because most matches are only used to get substrings. */
+static Py_ssize_t
+match_mark(MatchObject *self, Py_ssize_t i)
+{
+    Py_ssize_t mark = self->mark[i];
+    if (mark > 0 && string_is_utf8(self->string)) {
+        mark = _PyUnicode_UTF8IndexFromOffset(self->string, mark);
+    }
+    return mark;
 }
 
 /*[clinic input]
@@ -2784,7 +3036,7 @@ _sre_SRE_Match_start_impl(MatchObject *self, PyObject *group)
     }
 
     /* mark is -1 if group is undefined */
-    return self->mark[index*2];
+    return match_mark(self, index*2);
 }
 
 /*[clinic input]
@@ -2807,7 +3059,7 @@ _sre_SRE_Match_end_impl(MatchObject *self, PyObject *group)
     }
 
     /* mark is -1 if group is undefined */
-    return self->mark[index*2+1];
+    return match_mark(self, index*2+1);
 }
 
 LOCAL(PyObject*)
@@ -2847,7 +3099,7 @@ _sre_SRE_Match_span_impl(MatchObject *self, PyObject *group)
     }
 
     /* marks are -1 if group is undefined */
-    return _pair(self->mark[index*2], self->mark[index*2+1]);
+    return _pair(match_mark(self, index*2), match_mark(self, index*2+1));
 }
 
 static PyObject*
@@ -2862,7 +3114,7 @@ match_regs(MatchObject* self)
         return NULL;
 
     for (index = 0; index < self->groups; index++) {
-        item = _pair(self->mark[index*2], self->mark[index*2+1]);
+        item = _pair(match_mark(self, index*2), match_mark(self, index*2+1));
         if (!item) {
             Py_DECREF(regs);
             return NULL;
@@ -2951,7 +3203,7 @@ match_repr(PyObject *op)
     result = PyUnicode_FromFormat(
             "<%s object; span=(%zd, %zd), match=%.50R>",
             Py_TYPE(self)->tp_name,
-            self->mark[0], self->mark[1], group0);
+            match_mark(self, 0), match_mark(self, 1), group0);
     Py_DECREF(group0);
     return result;
 }
@@ -2968,7 +3220,6 @@ pattern_new_match(_sremodulestate* module_state,
     MatchObject* match;
     Py_ssize_t i, j;
     char* base;
-    int n;
 
     if (status > 0) {
 
@@ -2991,15 +3242,14 @@ pattern_new_match(_sremodulestate* module_state,
         /* fill in group slices */
 
         base = (char*) state->beginning;
-        n = state->charsize;
 
-        match->mark[0] = ((char*) state->start - base) / n;
-        match->mark[1] = ((char*) state->ptr - base) / n;
+        match->mark[0] = (char*) state->start - base;
+        match->mark[1] = (char*) state->ptr - base;
 
         for (i = j = 0; i < pattern->groups; i++, j+=2)
             if (j+1 <= state->lastmark && state->mark[j] && state->mark[j+1]) {
-                match->mark[j+2] = ((char*) state->mark[j] - base) / n;
-                match->mark[j+3] = ((char*) state->mark[j+1] - base) / n;
+                match->mark[j+2] = (char*) state->mark[j] - base;
+                match->mark[j+3] = (char*) state->mark[j+1] - base;
 
                 /* check wrong span */
                 if (match->mark[j+2] > match->mark[j+3]) {
