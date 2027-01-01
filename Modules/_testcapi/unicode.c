@@ -122,6 +122,19 @@ unicode_fromkindanddata(PyObject *self, PyObject *args)
 }
 
 
+/* Test PyUnicode_FromSubtype() */
+static PyObject *
+unicode_fromsubtype(PyObject *self, PyObject *args)
+{
+    PyObject *type, *unicode;
+    if (!PyArg_ParseTuple(args, "OO", &type, &unicode)) {
+        return NULL;
+    }
+    NULLABLE(unicode);
+    return PyUnicode_FromSubtype((PyTypeObject *)type, unicode);
+}
+
+
 // Test PyUnicode_AsUCS4().
 // Part of the limited C API, but the test needs PyUnicode_FromKindAndData().
 static PyObject *
@@ -902,6 +915,7 @@ static PyMethodDef TestMethods[] = {
     {"unicode_new",              unicode_new,                    METH_VARARGS},
     {"unicode_fill",             _PyCFunction_CAST(unicode_fill), METH_VARARGS | METH_KEYWORDS},
     {"unicode_fromkindanddata",  unicode_fromkindanddata,        METH_VARARGS},
+    {"unicode_fromsubtype",      unicode_fromsubtype,            METH_VARARGS},
     {"unicode_asucs4",           unicode_asucs4,                 METH_VARARGS},
     {"unicode_asucs4copy",       unicode_asucs4copy,             METH_VARARGS},
     {"unicode_asutf8",           unicode_asutf8,                 METH_VARARGS},
