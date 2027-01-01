@@ -20,6 +20,7 @@
 #include "pycore_object.h"        // _PyObject_VisitType()
 #include "pycore_ucnhash.h"       // _PyUnicode_Name_CAPI
 #include "pycore_unicodectype.h"  // _PyUnicode_IsXidStart()
+#include "pycore_unicodeobject.h" // _PyUnicode_NextInline()
 
 #include <stdbool.h>
 #include <stddef.h>               // offsetof()
@@ -615,8 +616,6 @@ nfd_nfkd(PyObject *self, PyObject *input, int k)
     PyObject *result;
     Py_UCS4 *output;
     Py_ssize_t i, o, osize;
-    int input_kind;
-    const void *input_data;
     /* Longest decomposition in Unicode 3.2: U+FDFA */
     Py_UCS4 stack[20];
     Py_ssize_t space, isize;
@@ -643,11 +642,11 @@ nfd_nfkd(PyObject *self, PyObject *input, int k)
         return NULL;
     }
     i = o = 0;
-    input_kind = PyUnicode_KIND(input);
-    input_data = PyUnicode_DATA(input);
+    Py_ssize_t cursor = 0;
+    Py_UCS4 ch;
 
-    while (i < isize) {
-        stack[stackptr++] = PyUnicode_READ(input_kind, input_data, i++);
+    while (_PyUnicode_NextInline(input, &cursor, &ch)) {
+        stack[stackptr++] = ch;
         while(stackptr) {
             Py_UCS4 code = stack[--stackptr];
             /* Hangul Decomposition adds three characters in
@@ -792,7 +791,7 @@ nfc_nfkc(PyObject *self, PyObject *input, int k)
 {
     PyObject *result;
     int kind;
-    const void *data;
+    Py_UCS4 *data;
     Py_UCS4 *output;
     Py_ssize_t i, i1, o, len;
     int f,l,index,index1,comb;
@@ -804,8 +803,13 @@ nfc_nfkc(PyObject *self, PyObject *input, int k)
     if (!result)
         return NULL;
 
-    kind = PyUnicode_KIND(result);
-    data = PyUnicode_DATA(result);
+    /* Composition reads the characters at any index. */
+    kind = PyUnicode_4BYTE_KIND;
+    data = PyUnicode_AsUCS4Copy(result);
+    if (data == NULL) {
+        Py_DECREF(result);
+        return NULL;
+    }
     len = PyUnicode_GET_LENGTH(result);
 
     /* We allocate a buffer for the output.
@@ -814,6 +818,7 @@ nfc_nfkc(PyObject *self, PyObject *input, int k)
     output = PyMem_NEW(Py_UCS4, len);
     if (!output) {
         PyErr_NoMemory();
+        PyMem_Free(data);
         Py_DECREF(result);
         return 0;
     }
@@ -914,6 +919,7 @@ nfc_nfkc(PyObject *self, PyObject *input, int k)
          Just advance the indices. */
       o++; i++;
     }
+    PyMem_Free(data);
     if (o == len) {
         /* No changes. Return original string. */
         PyMem_Free(output);
@@ -955,9 +961,8 @@ is_normalized_quickcheck(PyObject *self, PyObject *input, bool nfc, bool k,
         return YES;
     }
 
-    Py_ssize_t i, len;
-    int kind;
-    const void *data;
+    Py_ssize_t cursor = 0;
+    Py_UCS4 ch;
     unsigned char prev_combining = 0;
 
     /* The two quickcheck bits at this shift have type QuickcheckResult. */
@@ -965,12 +970,7 @@ is_normalized_quickcheck(PyObject *self, PyObject *input, bool nfc, bool k,
 
     QuickcheckResult result = YES; /* certainly normalized, unless we find something */
 
-    i = 0;
-    kind = PyUnicode_KIND(input);
-    data = PyUnicode_DATA(input);
-    len = PyUnicode_GET_LENGTH(input);
-    while (i < len) {
-        Py_UCS4 ch = PyUnicode_READ(kind, data, i++);
+    while (_PyUnicode_NextInline(input, &cursor, &ch)) {
         const _PyUnicode_DatabaseRecord *record = _getrecord_ex(ch);
 
         unsigned char combining = record->combining;
@@ -1787,6 +1787,7 @@ typedef struct {
     PyObject *str;
     Py_ssize_t start;
     Py_ssize_t pos;
+    Py_ssize_t cursor;
     Py_ssize_t end;
     int gcb;
     enum ExtPictState ep_state;
@@ -1928,6 +1929,11 @@ _Py_InitGraphemeBreak(_PyGraphemeBreak *iter, PyObject *str,
 {
     iter->str = str;
     iter->start = iter->pos = start;
+    iter->cursor = 0;
+    Py_UCS4 ch;
+    for (Py_ssize_t i = 0; start < end && i < start; i++) {
+        (void)_PyUnicode_Next(str, &iter->cursor, &ch);
+    }
     iter->end = end;
     iter->gcb = 0;
     iter->ep_state = ExtPictState_Init;
@@ -1942,10 +1948,9 @@ _Py_NextGraphemeBreak(_PyGraphemeBreak *iter)
         return -1;
     }
 
-    int kind = PyUnicode_KIND(iter->str);
-    void *pstr = PyUnicode_DATA(iter->str);
     while (iter->pos < iter->end) {
-        Py_UCS4 chr = PyUnicode_READ(kind, pstr, iter->pos);
+        Py_UCS4 chr;
+        (void)_PyUnicode_Next(iter->str, &iter->cursor, &chr);
         const _PyUnicode_DatabaseRecord *record = _getrecord_ex(chr);
         int gcb = record->grapheme_cluster_break;
         iter->ep_state = update_ext_pict_state(iter->ep_state, gcb, record->ext_pict);

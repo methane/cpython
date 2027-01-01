@@ -255,7 +255,7 @@ error:
 /* Check whether the characters at s start a valid
    UTF-8 sequence. Return the number of characters forming
    the sequence if yes, 0 if not.  The special cases match
-   those in stringlib/codecs.h:utf8_decode.
+   those in Objects/unicodeobject.c:unicode_utf8_sequence().
 */
 static int
 valid_utf8(const unsigned char* s)

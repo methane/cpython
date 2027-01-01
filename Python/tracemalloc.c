@@ -193,8 +193,6 @@ raw_free(void *ptr)
 static char *
 tracemalloc_encode_filename(PyObject *obj)
 {
-    int kind = PyUnicode_KIND(obj);
-    const void *data = PyUnicode_DATA(obj);
     Py_ssize_t length = PyUnicode_GET_LENGTH(obj);
 
     // worst case: 4 UTF-8 bytes per code point, plus the NUL terminator
@@ -207,8 +205,9 @@ tracemalloc_encode_filename(PyObject *obj)
     }
 
     char *p = buffer;
-    for (Py_ssize_t i = 0; i < length; i++) {
-        Py_UCS4 ch = PyUnicode_READ(kind, data, i);
+    Py_ssize_t cursor = 0;
+    Py_UCS4 ch;
+    while (_PyUnicode_Next(obj, &cursor, &ch)) {
         if (ch < 0x80) {
             *p++ = (char)ch;
         }

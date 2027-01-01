@@ -2317,9 +2317,9 @@ dec_dealloc(PyObject *dec)
 /******************************************************************************/
 
 Py_LOCAL_INLINE(int)
-is_space(int kind, const void *data, Py_ssize_t pos)
+is_space(PyObject *u, Py_ssize_t pos)
 {
-    Py_UCS4 ch = PyUnicode_READ(kind, data, pos);
+    Py_UCS4 ch = PyUnicode_READ_CHAR(u, pos);
     return Py_UNICODE_ISSPACE(ch);
 }
 
@@ -2334,15 +2334,11 @@ is_space(int kind, const void *data, Py_ssize_t pos)
 static char *
 numeric_as_ascii(PyObject *u, int strip_ws, int ignore_underscores)
 {
-    int kind;
-    const void *data;
     Py_UCS4 ch;
     char *res, *cp;
     Py_ssize_t j, len;
     int d;
 
-    kind = PyUnicode_KIND(u);
-    data = PyUnicode_DATA(u);
     len =  PyUnicode_GET_LENGTH(u);
 
     cp = res = PyMem_Malloc(len+1);
@@ -2353,16 +2349,16 @@ numeric_as_ascii(PyObject *u, int strip_ws, int ignore_underscores)
 
     j = 0;
     if (strip_ws) {
-        while (len > 0 && is_space(kind, data, len-1)) {
+        while (len > 0 && is_space(u, len-1)) {
             len--;
         }
-        while (j < len && is_space(kind, data, j)) {
+        while (j < len && is_space(u, j)) {
             j++;
         }
     }
 
     for (; j < len; j++) {
-        ch = PyUnicode_READ(kind, data, j);
+        ch = PyUnicode_READ_CHAR(u, j);
         if (ignore_underscores && ch == '_') {
             continue;
         }

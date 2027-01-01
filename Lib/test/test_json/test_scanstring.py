@@ -145,6 +145,28 @@ class TestScanstring:
             with self.assertRaises(self.JSONDecodeError, msg=s):
                 scanstring(s, 1, True)
 
+    def test_lengths(self):
+        # The C scanner finds the end of the string several bytes at a time.
+        scanstring = self.json.decoder.scanstring
+        for ch in 'a', '\xe9', '\u0416', '\u3042', '\ud7a3', '\udc80', '\U0001f40d':
+            for n in range(20):
+                for text in ch * n, 'a' * n + ch, ch + 'a' * n:
+                    with self.subTest(text=text):
+                        end = len(text) + 4
+                        for strict in True, False:
+                            self.assertEqual(
+                                scanstring(f'\u3042 "{text}" ', 3, strict),
+                                (text, end))
+                            self.assertEqual(
+                                scanstring(f'\u3042 "{text}\\n{text}"', 3, strict),
+                                (f'{text}\n{text}', end + len(text) + 2))
+                        s = f'\u3042 "{text}\n{text}"'
+                        self.assertEqual(scanstring(s, 3, False),
+                                         (f'{text}\n{text}', len(s)))
+                        with self.assertRaises(self.JSONDecodeError) as cm:
+                            scanstring(s, 3, True)
+                        self.assertEqual(cm.exception.pos, len(text) + 3)
+
     def test_overflow(self):
         with self.assertRaises(OverflowError):
             self.json.decoder.scanstring("xxx", sys.maxsize+1)

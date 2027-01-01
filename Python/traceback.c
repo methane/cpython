@@ -489,8 +489,6 @@ display_source_line(PyObject *f, PyObject *filename, int lineno, int indent,
     PyObject *lineobj = NULL;
     PyObject *res;
     char buf[MAXPATHLEN+1];
-    int kind;
-    const void *data;
 
     /* open the file */
     if (filename == NULL)
@@ -584,10 +582,9 @@ display_source_line(PyObject *f, PyObject *filename, int lineno, int indent,
     }
 
     /* remove the indentation of the line */
-    kind = PyUnicode_KIND(lineobj);
-    data = PyUnicode_DATA(lineobj);
-    for (i=0; i < PyUnicode_GET_LENGTH(lineobj); i++) {
-        Py_UCS4 ch = PyUnicode_READ(kind, data, i);
+    Py_ssize_t pos = 0;
+    Py_UCS4 ch;
+    for (i=0; _PyUnicode_Next(lineobj, &pos, &ch); i++) {
         if (ch != ' ' && ch != '\t' && ch != '\014')
             break;
     }
@@ -902,7 +899,6 @@ _Py_DumpASCII(int fd, PyObject *text)
     PyASCIIObject *ascii = _PyASCIIObject_CAST(text);
     Py_ssize_t i, size;
     int truncated;
-    int kind;
     void *data = NULL;
     Py_UCS4 ch;
 
@@ -910,7 +906,6 @@ _Py_DumpASCII(int fd, PyObject *text)
         return;
 
     size = ascii->length;
-    kind = ascii->state.kind;
     if (ascii->state.compact) {
         if (ascii->state.ascii)
             data = ascii + 1;
@@ -933,7 +928,7 @@ _Py_DumpASCII(int fd, PyObject *text)
 
     // Is an ASCII string?
     if (ascii->state.ascii) {
-        assert(kind == PyUnicode_1BYTE_KIND);
+        assert(ascii->state.kind == PyUnicode_1BYTE_KIND);
         char *str = data;
 
         int need_escape = 0;
@@ -951,8 +946,9 @@ _Py_DumpASCII(int fd, PyObject *text)
         }
     }
 
+    Py_ssize_t cursor = 0;
     for (i=0; i < size; i++) {
-        ch = PyUnicode_READ(kind, data, i);
+        (void)_PyUnicode_Next(text, &cursor, &ch);
         if (' ' <= ch && ch <= 126) {
             /* printable ASCII character */
             dump_char(fd, (char)ch);

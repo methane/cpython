@@ -577,6 +577,7 @@ NON_ESCAPING_FUNCTIONS = (
     "PyTuple_GET_SIZE",
     "PyType_HasFeature",
     "PyUnicode_Concat",
+    "PyUnicode_FromOrdinal",
     "PyUnicode_GET_LENGTH",
     "PyUnicode_READ_CHAR",
     "PyUnicode_IS_COMPACT_ASCII",

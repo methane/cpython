@@ -795,17 +795,12 @@ show_warning(PyThreadState *tstate, PyObject *filename, int lineno,
 
     /* Print "  source_line\n" */
     if (sourceline) {
-        int kind;
-        const void *data;
-        Py_ssize_t i, len;
+        Py_ssize_t i, len, pos = 0;
         Py_UCS4 ch;
         PyObject *truncated;
 
-        kind = PyUnicode_KIND(sourceline);
-        data = PyUnicode_DATA(sourceline);
         len = PyUnicode_GET_LENGTH(sourceline);
-        for (i=0; i<len; i++) {
-            ch = PyUnicode_READ(kind, data, i);
+        for (i=0; _PyUnicode_Next(sourceline, &pos, &ch); i++) {
             if (ch != ' ' && ch != '\t' && ch != '\014')
                 break;
         }

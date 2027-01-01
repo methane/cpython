@@ -28,21 +28,11 @@ STRINGLIB(replace_1char_inplace)(STRINGLIB_CHAR* s, STRINGLIB_CHAR* end,
                     break;
                 if (!--attempts) {
                     /* if u1 was not found for attempts iterations,
-                       use FASTSEARCH() or memchr() */
-#ifdef STRINGLIB_FAST_MEMCHR
+                       use memchr() */
                     s++;
-                    s = STRINGLIB_FAST_MEMCHR(s, u1, end - s);
+                    s = memchr(s, u1, end - s);
                     if (s == NULL)
                         return;
-#else
-                    Py_ssize_t i;
-                    STRINGLIB_CHAR ch1 = (STRINGLIB_CHAR) u1;
-                    s++;
-                    i = FASTSEARCH(s, end - s, &ch1, 1, 0, FAST_SEARCH);
-                    if (i < 0)
-                        return;
-                    s += i;
-#endif
                     /* restart the dummy loop */
                     break;
                 }

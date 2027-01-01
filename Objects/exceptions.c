@@ -2941,19 +2941,11 @@ SyntaxError_traverse(PyObject *op, visitproc visit, void *arg)
 static PyObject*
 my_basename(PyObject *name)
 {
-    Py_ssize_t i, size, offset;
-    int kind;
-    const void *data;
+    Py_ssize_t size, offset;
 
-    kind = PyUnicode_KIND(name);
-    data = PyUnicode_DATA(name);
     size = PyUnicode_GET_LENGTH(name);
-    offset = 0;
-    for(i=0; i < size; i++) {
-        if (PyUnicode_READ(kind, data, i) == SEP) {
-            offset = i + 1;
-        }
-    }
+    /* The index after the last separator, or 0. */
+    offset = PyUnicode_FindChar(name, SEP, 0, size, -1) + 1;
     if (offset != 0) {
         return PyUnicode_Substring(name, offset, size);
     }

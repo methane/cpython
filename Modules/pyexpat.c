@@ -1612,8 +1612,6 @@ PyUnknownEncodingHandler(void *encodingHandlerData,
 {
     PyObject *u;
     int i;
-    const void *data;
-    int kind;
 
     if (PyErr_Occurred())
         return XML_STATUS_ERROR;
@@ -1669,10 +1667,8 @@ PyUnknownEncodingHandler(void *encodingHandlerData,
         return XML_STATUS_ERROR;
     }
 
-    kind = PyUnicode_KIND(u);
-    data = PyUnicode_DATA(u);
     for (i = 0; i < 256; i++) {
-        Py_UCS4 ch = PyUnicode_READ(kind, data, i);
+        Py_UCS4 ch = PyUnicode_READ_CHAR(u, i);
         if (ch != Py_UNICODE_REPLACEMENT_CHARACTER)
             info->map[i] = ch;
         else

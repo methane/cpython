@@ -762,17 +762,15 @@ n_decimal_digits_for_codepoint(Py_UCS4 ch)
 static PyObject *
 codec_handler_unicode_replacement_character(Py_ssize_t count)
 {
-    PyObject *res = PyUnicode_New(count, Py_UNICODE_REPLACEMENT_CHARACTER);
-    if (res == NULL) {
+    _PyUnicodeWriter writer;
+    _PyUnicodeWriter_Init(&writer);
+    if (_PyUnicodeWriter_WriteFill(&writer, Py_UNICODE_REPLACEMENT_CHARACTER,
+                                   count) < 0)
+    {
+        _PyUnicodeWriter_Dealloc(&writer);
         return NULL;
     }
-    assert(count == 0 || PyUnicode_KIND(res) == PyUnicode_2BYTE_KIND);
-    Py_UCS2 *outp = PyUnicode_2BYTE_DATA(res);
-    for (Py_ssize_t i = 0; i < count; ++i) {
-        outp[i] = Py_UNICODE_REPLACEMENT_CHARACTER;
-    }
-    assert(_PyUnicode_CheckConsistency(res, 1));
-    return res;
+    return _PyUnicodeWriter_Finish(&writer);
 }
 
 
