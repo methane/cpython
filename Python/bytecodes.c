@@ -1019,15 +1019,25 @@ dummy_func(
             EXIT_IF(!_PyLong_IsNonNegativeCompact((PyLongObject*)sub));
             Py_ssize_t index = ((PyLongObject*)sub)->long_value.ob_digit[0];
             EXIT_IF(PyUnicode_GET_LENGTH(str) <= index);
-            // Specialize for reading an ASCII character from any string:
+            // The character is located once, whatever it is: finding it
+            // again in the generic instruction would cost a second
+            // conversion of the index to a byte offset.
             Py_UCS4 c = PyUnicode_READ_CHAR(str, index);
-            EXIT_IF(Py_ARRAY_LENGTH(_Py_SINGLETON(strings).ascii) <= c);
             STAT_INC(BINARY_OP, hit);
-            PyObject *res_o = (PyObject*)&_Py_SINGLETON(strings).ascii[c];
+            PyObject *res_o;
+            if (c < Py_ARRAY_LENGTH(_Py_SINGLETON(strings).ascii)) {
+                res_o = (PyObject*)&_Py_SINGLETON(strings).ascii[c];
+            }
+            else {
+                res_o = PyUnicode_FromOrdinal(c);
+                if (res_o == NULL) {
+                    ERROR_NO_POP();
+                }
+            }
+            res = PyStackRef_FromPyObjectSteal(res_o);
             s = str_st;
             i = sub_st;
             INPUTS_DEAD();
-            res = PyStackRef_FromPyObjectBorrow(res_o);
         }
 
         op(_GUARD_NOS_TUPLE, (nos, unused -- nos, unused)) {

@@ -13,6 +13,7 @@
 #include "multibytecodec.h"
 #include "clinic/multibytecodec.c.h"
 #include "pycore_tuple.h"         // _PyTuple_FromPairSteal
+#include "pycore_unicodeobject.h" // _PyUnicode_GetPrimaryUTF8()
 
 #include <stddef.h>               // offsetof()
 
@@ -508,6 +509,7 @@ multibytecodec_encode(const MultibyteCodec *codec,
     Py_ssize_t datalen;
     int kind;
     const void *data;
+    Py_UCS4 *copy = NULL;
 
     datalen = PyUnicode_GET_LENGTH(text);
 
@@ -524,8 +526,22 @@ multibytecodec_encode(const MultibyteCodec *codec,
     buf.inobj = text;   /* borrowed reference */
     buf.inpos = 0;
     buf.inlen = datalen;
-    kind = PyUnicode_KIND(buf.inobj);
-    data = PyUnicode_DATA(buf.inobj);
+    if (PyUnicode_IS_ASCII(text) ||
+        _PyUnicode_GetPrimaryUTF8(text, NULL) == NULL)
+    {
+        kind = PyUnicode_KIND(text);
+        data = PyUnicode_DATA(text);
+    }
+    else {
+        /* The codecs index the characters: use a temporary copy, rather than
+           the FSR which would stay cached in the string. */
+        copy = PyUnicode_AsUCS4Copy(text);
+        if (copy == NULL) {
+            goto errorexit;
+        }
+        kind = PyUnicode_4BYTE_KIND;
+        data = copy;
+    }
 
     if (datalen > (PY_SSIZE_T_MAX - 16) / 2) {
         PyErr_NoMemory();
@@ -571,11 +587,13 @@ multibytecodec_encode(const MultibyteCodec *codec,
 
     if (inpos_t)
         *inpos_t = buf.inpos;
+    PyMem_Free(copy);
     Py_XDECREF(buf.excobj);
     ERROR_DECREF(errors);
     return PyBytesWriter_FinishWithPointer(buf.writer, buf.outbuf);
 
 errorexit:
+    PyMem_Free(copy);
     Py_XDECREF(buf.excobj);
     ERROR_DECREF(errors);
     PyBytesWriter_Discard(buf.writer);

@@ -5,8 +5,6 @@
 
 #define FASTSEARCH               ucs1lib_fastsearch
 #define STRINGLIB(F)             asciilib_##F
-#define STRINGLIB_SIZEOF_CHAR    1
-#define STRINGLIB_MAX_CHAR       0x7Fu
 #define STRINGLIB_CHAR           Py_UCS1
 #define STRINGLIB_ISSPACE        Py_UNICODE_ISSPACE
 #define STRINGLIB_ISLINEBREAK    BLOOM_LINEBREAK

@@ -172,7 +172,6 @@ INCLUDES = format_tsv_lines([
     ('Objects/stringlib/find.h', 'Objects/stringlib/fastsearch.h'),
     ('Objects/stringlib/partition.h', 'Objects/stringlib/fastsearch.h'),
     ('Objects/stringlib/replace.h', 'Objects/stringlib/fastsearch.h'),
-    ('Objects/stringlib/repr.h', 'Objects/stringlib/fastsearch.h'),
     ('Objects/stringlib/split.h', 'Objects/stringlib/fastsearch.h'),
 ])
 
@@ -284,8 +283,7 @@ MACROS = format_tsv_lines([
 
     # others
     ('Modules/_sre/sre_lib.h', 'LOCAL(type)', 'static inline type'),
-    ('Modules/_sre/sre_lib.h', 'SRE(F)', 'sre_ucs2_##F'),
-    ('Objects/stringlib/codecs.h', 'STRINGLIB_IS_UNICODE', '1'),
+    ('Modules/_sre/sre_lib.h', 'SRE(F)', 'sre_ucs1_##F'),
     ('Include/internal/pycore_crossinterp_data_registry.h', 'Py_CORE_CROSSINTERP_DATA_REGISTRY_H', '1'),
 ])
 
@@ -328,8 +326,8 @@ MAX_SIZES = {
     _abs('Python/optimizer.c'): (100_000, 5_000),
     _abs('Python/parking_lot.c'): (40_000, 1000),
     _abs('Python/perf_jit_trampoline.c'): (40_000, 1000),
-    _abs('Python/pylifecycle.c'): (750_000, 5000),
-    _abs('Python/pystate.c'): (750_000, 5000),
+    _abs('Python/pylifecycle.c'): (800_000, 5000),
+    _abs('Python/pystate.c'): (800_000, 5000),
     _abs('Python/initconfig.c'): (50_000, 500),
 
     # Generated files:

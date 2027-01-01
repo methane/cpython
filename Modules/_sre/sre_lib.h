@@ -10,9 +10,116 @@
 
 /* String matching engine */
 
-/* This file is included three times, with different character settings */
+/* This file is included twice, with different character settings:
+   UCS1 and UTF-8 (see SRE_UTF8) */
 
-LOCAL(int)
+#ifndef SRE_UTF8
+#  define SRE_UTF8 0
+#endif
+
+/* Character access.  The pointers of the engine always point to the start
+   of a character (except ptr after `ptr--` in REPEAT_ONE; see
+   SRE_TAIL_SEEK).  In the UTF-8 engine a character is a sequence of 1-4
+   bytes; see the comment about the UTF-8 engine in sre.c. */
+#if SRE_UTF8
+   /* the character at p (p < end) */
+#  define SRE_CHAR_AT(p) sre_utf8_decode(p)
+   /* the character before p (p > beginning) */
+#  define SRE_CHAR_BEFORE(p) sre_utf8_decode(sre_utf8_prev(p))
+   /* the position after the character at p (p < end) */
+#  define SRE_NEXT(p) ((p) + sre_utf8_width(*(p)))
+   /* the position of the character before p (p > beginning) */
+#  define SRE_PREV(p) sre_utf8_prev(p)
+   /* SRE(match) only: the character at ptr (ptr < end); the position after
+      it is remembered in the local variable `next`, for SRE_SKIP_CHAR(ptr)
+      which must follow without a DO_JUMP in between */
+#  define SRE_READ_CHAR(ptr) (next = sre_utf8_next((ptr), &ch), ch)
+#  define SRE_SKIP_CHAR(ptr) ((ptr) = next)
+   /* the position n characters after ptr (before ptr if n < 0), or NULL
+      if there are not so many characters */
+#  define SRE_SKIP(ptr, n) sre_utf8_skip(state, (ptr), (n))
+   /* true if there are at least n characters in [ptr, end), where end is
+      state->end and n <= end - ptr was already checked */
+#  define SRE_HAS_CHARS(ptr, end, n)                    \
+    ((n) <= 1 || (n) <= ((end) - (ptr)) / 4 || SRE_SKIP(ptr, n) != NULL)
+#else
+#  define SRE_CHAR_AT(p) ((SRE_CODE) (p)[0])
+#  define SRE_CHAR_BEFORE(p) ((SRE_CODE) (p)[-1])
+#  define SRE_NEXT(p) ((p) + 1)
+#  define SRE_PREV(p) ((p) - 1)
+#  define SRE_READ_CHAR(ptr) ((SRE_CODE) (ptr)[0])
+#  define SRE_SKIP_CHAR(ptr) ((ptr)++)
+#  define SRE_SKIP(ptr, n) ((ptr) + (n))
+#  define SRE_HAS_CHARS(ptr, end, n) 1
+#endif
+
+/* Loop of SRE(count): skip characters while COND (an expression which
+   uses the character ch) is true. */
+#if SRE_UTF8
+#  define SRE_COUNT_WHILE(COND)                         \
+    while (ptr < end && n > 0) {                        \
+        const SRE_CHAR *next_ = sre_utf8_next(ptr, &ch); \
+        if (!(COND))                                    \
+            break;                                      \
+        ptr = next_;                                    \
+        n--;                                            \
+    }
+#else
+#  define SRE_COUNT_WHILE(COND)                         \
+    while (ptr < end && (ch = *ptr, (COND)))            \
+        ptr++
+#endif
+
+/* Backtracking of REPEAT_ONE: give back one character.  count is
+   the number of SRE_CHAR units between the end of the mandatory
+   repetitions and ptr; it is set to a negative number if there is no
+   character to give back (then ptr is not valid anymore). */
+#if SRE_UTF8
+#  define SRE_REPEAT_BACK(ptr, count)                   \
+    do {                                                \
+        if ((count) > 0) {                              \
+            const SRE_CHAR *prev_ = SRE_PREV(ptr);      \
+            (count) -= (ptr) - prev_;                   \
+            (ptr) = prev_;                              \
+        }                                               \
+        else {                                          \
+            (count) = -1;                               \
+        }                                               \
+    } while (0)
+   /* REPEAT_ONE with a literal tail: go back to the last position at or
+      before ptr where the character chr occurs.  The bytes are searched,
+      not the characters: an occurrence of the encoded character always
+      starts at a character boundary.  ptr can be inside a character on
+      entry (after `ptr--; count--`); it is a boundary again on exit unless
+      count < 0. */
+#  define SRE_TAIL_SEEK(ptr, end, count, chr)                           \
+    do {                                                                \
+        if ((count) >= 0 &&                                             \
+            ((ptr) >= (end) || (chr) >= 0x80 || *(ptr) != (chr)))       \
+        {                                                               \
+            const SRE_CHAR *low_ = (ptr) - (count);                     \
+            const SRE_CHAR *found_ =                                    \
+                sre_utf8_rfind_char(low_, (ptr), (end), (chr));         \
+            if (found_ != NULL) {                                       \
+                (count) = found_ - low_;                                \
+                (ptr) = found_;                                         \
+            }                                                           \
+            else {                                                      \
+                (count) = -1;                                           \
+            }                                                           \
+        }                                                               \
+    } while (0)
+#else
+#  define SRE_REPEAT_BACK(ptr, count) \
+    do { (ptr)--; (count)--; } while (0)
+#  define SRE_TAIL_SEEK(ptr, end, count, chr)                           \
+    while ((count) >= 0 && ((ptr) >= (end) || *(ptr) != (chr))) {       \
+        (ptr)--;                                                        \
+        (count)--;                                                      \
+    }
+#endif
+
+static inline Py_ALWAYS_INLINE int
 SRE(at)(SRE_STATE* state, const SRE_CHAR* ptr, SRE_CODE at)
 {
     /* check if pointer is at given position */
@@ -57,30 +164,30 @@ SRE(at)(SRE_STATE* state, const SRE_CHAR* ptr, SRE_CODE at)
 
     case SRE_AT_LOC_BOUNDARY:
         thatp = ((void*) ptr > state->beginning) ?
-            SRE_LOC_IS_WORD((int) ptr[-1]) : 0;
+            SRE_LOC_IS_WORD((int) SRE_CHAR_BEFORE(ptr)) : 0;
         thisp = ((void*) ptr < state->end) ?
-            SRE_LOC_IS_WORD((int) ptr[0]) : 0;
+            SRE_LOC_IS_WORD((int) SRE_CHAR_AT(ptr)) : 0;
         return thisp != thatp;
 
     case SRE_AT_LOC_NON_BOUNDARY:
         thatp = ((void*) ptr > state->beginning) ?
-            SRE_LOC_IS_WORD((int) ptr[-1]) : 0;
+            SRE_LOC_IS_WORD((int) SRE_CHAR_BEFORE(ptr)) : 0;
         thisp = ((void*) ptr < state->end) ?
-            SRE_LOC_IS_WORD((int) ptr[0]) : 0;
+            SRE_LOC_IS_WORD((int) SRE_CHAR_AT(ptr)) : 0;
         return thisp == thatp;
 
     case SRE_AT_UNI_BOUNDARY:
         thatp = ((void*) ptr > state->beginning) ?
-            SRE_UNI_IS_WORD((int) ptr[-1]) : 0;
+            SRE_UNI_IS_WORD((int) SRE_CHAR_BEFORE(ptr)) : 0;
         thisp = ((void*) ptr < state->end) ?
-            SRE_UNI_IS_WORD((int) ptr[0]) : 0;
+            SRE_UNI_IS_WORD((int) SRE_CHAR_AT(ptr)) : 0;
         return thisp != thatp;
 
     case SRE_AT_UNI_NON_BOUNDARY:
         thatp = ((void*) ptr > state->beginning) ?
-            SRE_UNI_IS_WORD((int) ptr[-1]) : 0;
+            SRE_UNI_IS_WORD((int) SRE_CHAR_BEFORE(ptr)) : 0;
         thisp = ((void*) ptr < state->end) ?
-            SRE_UNI_IS_WORD((int) ptr[0]) : 0;
+            SRE_UNI_IS_WORD((int) SRE_CHAR_AT(ptr)) : 0;
         return thisp == thatp;
 
     }
@@ -244,41 +351,65 @@ SRE(charset_loc_ignore)(SRE_STATE* state, const SRE_CODE* set, SRE_CODE ch)
 
 LOCAL(Py_ssize_t) SRE(match)(SRE_STATE* state, const SRE_CODE* pattern, int toplevel);
 
+/* Count the repetitions of a one-character pattern at state->ptr, at most
+   maxcount.  Return the number of SRE_CHAR units matched. */
 LOCAL(Py_ssize_t)
 SRE(count)(SRE_STATE* state, const SRE_CODE* pattern, Py_ssize_t maxcount)
 {
     SRE_CODE chr;
     SRE_CODE arg;
+    SRE_CODE ch;
+#if SRE_UTF8
+    /* number of characters that can still be matched */
+    Py_ssize_t n;
+#else
     SRE_CHAR c;
+#endif
     const SRE_CHAR* ptr = (const SRE_CHAR *)state->ptr;
     const SRE_CHAR* end = (const SRE_CHAR *)state->end;
     Py_ssize_t i;
     INIT_TRACE(state);
 
+#if SRE_UTF8
+    n = (maxcount == SRE_MAXREPEAT) ? PY_SSIZE_T_MAX : maxcount;
+#else
     /* adjust end */
     if (maxcount < end - ptr && maxcount != SRE_MAXREPEAT)
         end = ptr + maxcount;
+#endif
 
     switch (pattern[0]) {
 
     case SRE_OP_IN:
         /* repeated set */
         TRACE(("|%p|%p|COUNT IN\n", pattern, ptr));
-        while (ptr < end && SRE(charset)(state, pattern + 2, *ptr))
-            ptr++;
+        SRE_COUNT_WHILE(SRE(charset)(state, pattern + 2, ch));
         break;
 
     case SRE_OP_ANY:
         /* repeated dot wildcard. */
         TRACE(("|%p|%p|COUNT ANY\n", pattern, ptr));
-        while (ptr < end && !SRE_IS_LINEBREAK(*ptr))
-            ptr++;
+#if SRE_UTF8
+        if (n >= end - ptr) {
+            const SRE_CHAR *p = memchr(ptr, '\n', end - ptr);
+            ptr = p ? p : end;
+            break;
+        }
+#endif
+        SRE_COUNT_WHILE(!SRE_IS_LINEBREAK(ch));
         break;
 
     case SRE_OP_ANY_ALL:
         /* repeated dot wildcard.  skip to the end of the target
            string, and backtrack from there */
         TRACE(("|%p|%p|COUNT ANY_ALL\n", pattern, ptr));
+#if SRE_UTF8
+        const SRE_CHAR *limit = SRE_SKIP(ptr, n);
+        if (limit != NULL) {
+            end = limit;
+            n = 0;
+        }
+#endif
         ptr = end;
         break;
 
@@ -286,103 +417,158 @@ SRE(count)(SRE_STATE* state, const SRE_CODE* pattern, Py_ssize_t maxcount)
         /* repeated literal */
         chr = pattern[1];
         TRACE(("|%p|%p|COUNT LITERAL %d\n", pattern, ptr, chr));
+#if SRE_UTF8
+        if (chr < 0x80) {
+            /* every repetition is one byte */
+            if (n < end - ptr)
+                end = ptr + n;
+            while (ptr < end && *ptr == chr)
+                ptr++;
+            n -= ptr - (const SRE_CHAR *)state->ptr;
+        }
+        else {
+            SRE_COUNT_WHILE(ch == chr);
+        }
+#else
         c = (SRE_CHAR) chr;
-#if SIZEOF_SRE_CHAR < 4
-        if ((SRE_CODE) c != chr)
-            ; /* literal can't match: doesn't fit in char width */
-        else
+        /* otherwise the literal can't match: doesn't fit in char width */
+        if ((SRE_CODE) c == chr) {
+            while (ptr < end && *ptr == c)
+                ptr++;
+        }
 #endif
-        while (ptr < end && *ptr == c)
-            ptr++;
         break;
 
     case SRE_OP_LITERAL_IGNORE:
         /* repeated literal */
         chr = pattern[1];
         TRACE(("|%p|%p|COUNT LITERAL_IGNORE %d\n", pattern, ptr, chr));
-        while (ptr < end && (SRE_CODE) sre_lower_ascii(*ptr) == chr)
-            ptr++;
+        SRE_COUNT_WHILE((SRE_CODE) sre_lower_ascii(ch) == chr);
         break;
 
     case SRE_OP_LITERAL_UNI_IGNORE:
         /* repeated literal */
         chr = pattern[1];
         TRACE(("|%p|%p|COUNT LITERAL_UNI_IGNORE %d\n", pattern, ptr, chr));
-        while (ptr < end && (SRE_CODE) sre_lower_unicode(*ptr) == chr)
-            ptr++;
+        SRE_COUNT_WHILE((SRE_CODE) sre_lower_unicode(ch) == chr);
         break;
 
     case SRE_OP_LITERAL_LOC_IGNORE:
         /* repeated literal */
         chr = pattern[1];
         TRACE(("|%p|%p|COUNT LITERAL_LOC_IGNORE %d\n", pattern, ptr, chr));
-        while (ptr < end && char_loc_ignore(chr, *ptr))
-            ptr++;
+        SRE_COUNT_WHILE(char_loc_ignore(chr, ch));
         break;
 
     case SRE_OP_NOT_LITERAL:
         /* repeated non-literal */
         chr = pattern[1];
         TRACE(("|%p|%p|COUNT NOT_LITERAL %d\n", pattern, ptr, chr));
+#if SRE_UTF8
+        if (n >= end - ptr) {
+            /* search the bytes of the character */
+            const SRE_CHAR *p = (chr < 0x80) ?
+                memchr(ptr, (int)chr, end - ptr) :
+                sre_utf8_find_literal(ptr, end, chr);
+            ptr = p ? p : end;
+        }
+        else {
+            SRE_COUNT_WHILE(ch != chr);
+        }
+#else
         c = (SRE_CHAR) chr;
-#if SIZEOF_SRE_CHAR < 4
-        if ((SRE_CODE) c != chr)
+        if ((SRE_CODE) c != chr) {
             ptr = end; /* literal can't match: doesn't fit in char width */
-        else
+        }
+        else {
+            while (ptr < end && *ptr != c)
+                ptr++;
+        }
 #endif
-        while (ptr < end && *ptr != c)
-            ptr++;
         break;
 
     case SRE_OP_NOT_LITERAL_IGNORE:
         /* repeated non-literal */
         chr = pattern[1];
         TRACE(("|%p|%p|COUNT NOT_LITERAL_IGNORE %d\n", pattern, ptr, chr));
-        while (ptr < end && (SRE_CODE) sre_lower_ascii(*ptr) != chr)
-            ptr++;
+        SRE_COUNT_WHILE((SRE_CODE) sre_lower_ascii(ch) != chr);
         break;
 
     case SRE_OP_NOT_LITERAL_UNI_IGNORE:
         /* repeated non-literal */
         chr = pattern[1];
         TRACE(("|%p|%p|COUNT NOT_LITERAL_UNI_IGNORE %d\n", pattern, ptr, chr));
-        while (ptr < end && (SRE_CODE) sre_lower_unicode(*ptr) != chr)
-            ptr++;
+        SRE_COUNT_WHILE((SRE_CODE) sre_lower_unicode(ch) != chr);
         break;
 
     case SRE_OP_NOT_LITERAL_LOC_IGNORE:
         /* repeated non-literal */
         chr = pattern[1];
         TRACE(("|%p|%p|COUNT NOT_LITERAL_LOC_IGNORE %d\n", pattern, ptr, chr));
-        while (ptr < end && !char_loc_ignore(chr, *ptr))
-            ptr++;
+        SRE_COUNT_WHILE(!char_loc_ignore(chr, ch));
         break;
 
     case SRE_OP_CATEGORY:
         arg = pattern[1];
         TRACE(("|%p|%p|COUNT CATEGORY %d\n", pattern, ptr, arg));
-        while (ptr < end && sre_category(arg, *ptr))
-            ptr++;
+        SRE_COUNT_WHILE(sre_category(arg, ch));
         break;
 
     default:
         /* repeated single character pattern */
         TRACE(("|%p|%p|COUNT SUBPATTERN\n", pattern, ptr));
         while ((SRE_CHAR*) state->ptr < end) {
+#if SRE_UTF8
+            if (n <= 0)
+                break;
+#endif
             i = SRE(match)(state, pattern, 0);
             if (i < 0)
                 return i;
             if (!i)
                 break;
+#if SRE_UTF8
+            n--;
+#endif
         }
         TRACE(("|%p|%p|COUNT %zd\n", pattern, ptr,
                (SRE_CHAR*) state->ptr - ptr));
+#if SRE_UTF8
+        state->count_left = n;
+#endif
         return (SRE_CHAR*) state->ptr - ptr;
     }
 
     TRACE(("|%p|%p|COUNT %zd\n", pattern, ptr,
            ptr - (SRE_CHAR*) state->ptr));
+#if SRE_UTF8
+    state->count_left = n;
+#endif
     return ptr - (SRE_CHAR*) state->ptr;
+}
+
+/* Return the number of SRE_CHAR units that a REPEAT_ONE (pattern points to
+   <skip> <1=min> <2=max> item) can give back after `units` units were matched
+   at start: those after the first min characters.  Return a negative number
+   if there are fewer characters. */
+static inline Py_ALWAYS_INLINE Py_ssize_t
+SRE(surplus)(SRE_STATE* state, const SRE_CHAR* start, Py_ssize_t units,
+             const SRE_CODE* pattern)
+{
+    Py_ssize_t n = pattern[1];
+#if SRE_UTF8
+    if (n > 0 && n <= units) {
+        if (pattern[2] == pattern[1]) {
+            if (state->count_left == 0)
+                return 0;
+            if (units != n)
+                return -1;
+        }
+        const SRE_CHAR* p = SRE_SKIP(start, n);
+        return p != NULL ? units - (p - start) : -1;
+    }
+#endif
+    return units - n;
 }
 
 /* The macros below should be used to protect recursive SRE(match)()
@@ -514,7 +700,7 @@ do { \
     DATA_STACK_LOOKUP_AT(state,t,p,pos)
 
 #define PTR_TO_INDEX(ptr) \
-    ((ptr) ? ((char*)(ptr) - (char*)state->beginning) / state->charsize : -1)
+    ((ptr) ? ((char*)(ptr) - (char*)state->beginning) : -1)
 
 #if VERBOSE
 #  define MARK_TRACE(label, lastmark) \
@@ -669,6 +855,13 @@ SRE(match)(SRE_STATE* state, const SRE_CODE* pattern, int toplevel)
 
     SRE(match_context)* ctx;
     SRE(match_context)* nextctx;
+    const SRE_CHAR *back;       /* see SRE_OP_ASSERT */
+#if SRE_UTF8
+    /* Scratch variables.  DO_JUMP() only restores pattern and ptr: the
+       value of any other local variable is lost across it. */
+    SRE_CODE ch;                /* see SRE_READ_CHAR() */
+    const SRE_CHAR *next;
+#endif
     INIT_TRACE(state);
 
     TRACE(("|%p|%p|ENTER\n", pattern, state->ptr));
@@ -691,7 +884,10 @@ entrance:
     if (pattern[0] == SRE_OP_INFO) {
         /* optimization info block */
         /* <INFO> <1=skip> <2=flags> <3=min> ... */
-        if (pattern[3] && (uintptr_t)(end - ptr) < pattern[3]) {
+        if (pattern[3] &&
+            ((uintptr_t)(end - ptr) < pattern[3] ||
+             !SRE_HAS_CHARS(ptr, end, (Py_ssize_t) pattern[3])))
+        {
             TRACE(("reject (got %tu chars, need %zu)\n",
                    end - ptr, (size_t) pattern[3]));
             RETURN_FAILURE;
@@ -737,10 +933,20 @@ dispatch:
             /* <LITERAL> <code> */
             TRACE(("|%p|%p|LITERAL %d\n", pattern,
                    ptr, *pattern));
-            if (ptr >= end || (SRE_CODE) ptr[0] != pattern[0])
+#if SRE_UTF8
+            if (pattern[0] < 0x80) {
+                /* an ASCII byte is always a whole character */
+                if (ptr >= end || *ptr != pattern[0])
+                    RETURN_FAILURE;
+                pattern++;
+                ptr++;
+                DISPATCH;
+            }
+#endif
+            if (ptr >= end || SRE_READ_CHAR(ptr) != pattern[0])
                 RETURN_FAILURE;
             pattern++;
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_NOT_LITERAL):
@@ -748,10 +954,10 @@ dispatch:
             /* <NOT_LITERAL> <code> */
             TRACE(("|%p|%p|NOT_LITERAL %d\n", pattern,
                    ptr, *pattern));
-            if (ptr >= end || (SRE_CODE) ptr[0] == pattern[0])
+            if (ptr >= end || SRE_READ_CHAR(ptr) == pattern[0])
                 RETURN_FAILURE;
             pattern++;
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_SUCCESS):
@@ -780,10 +986,10 @@ dispatch:
             /* <CATEGORY> <code> */
             TRACE(("|%p|%p|CATEGORY %d\n", pattern,
                    ptr, *pattern));
-            if (ptr >= end || !sre_category(pattern[0], ptr[0]))
+            if (ptr >= end || !sre_category(pattern[0], SRE_READ_CHAR(ptr)))
                 RETURN_FAILURE;
             pattern++;
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_ANY):
@@ -792,7 +998,7 @@ dispatch:
             TRACE(("|%p|%p|ANY\n", pattern, ptr));
             if (ptr >= end || SRE_IS_LINEBREAK(ptr[0]))
                 RETURN_FAILURE;
-            ptr++;
+            ptr = SRE_NEXT(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_ANY_ALL):
@@ -801,7 +1007,7 @@ dispatch:
             TRACE(("|%p|%p|ANY_ALL\n", pattern, ptr));
             if (ptr >= end)
                 RETURN_FAILURE;
-            ptr++;
+            ptr = SRE_NEXT(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_IN):
@@ -809,99 +1015,102 @@ dispatch:
             /* <IN> <skip> <set> */
             TRACE(("|%p|%p|IN\n", pattern, ptr));
             if (ptr >= end ||
-                !SRE(charset)(state, pattern + 1, *ptr))
+                !SRE(charset)(state, pattern + 1, SRE_READ_CHAR(ptr)))
                 RETURN_FAILURE;
             pattern += pattern[0];
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_LITERAL_IGNORE):
             TRACE(("|%p|%p|LITERAL_IGNORE %d\n",
                    pattern, ptr, pattern[0]));
             if (ptr >= end ||
-                sre_lower_ascii(*ptr) != *pattern)
+                sre_lower_ascii(SRE_READ_CHAR(ptr)) != *pattern)
                 RETURN_FAILURE;
             pattern++;
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_LITERAL_UNI_IGNORE):
             TRACE(("|%p|%p|LITERAL_UNI_IGNORE %d\n",
                    pattern, ptr, pattern[0]));
             if (ptr >= end ||
-                sre_lower_unicode(*ptr) != *pattern)
+                sre_lower_unicode(SRE_READ_CHAR(ptr)) != *pattern)
                 RETURN_FAILURE;
             pattern++;
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_LITERAL_LOC_IGNORE):
             TRACE(("|%p|%p|LITERAL_LOC_IGNORE %d\n",
                    pattern, ptr, pattern[0]));
             if (ptr >= end
-                || !char_loc_ignore(*pattern, *ptr))
+                || !char_loc_ignore(*pattern, SRE_READ_CHAR(ptr)))
                 RETURN_FAILURE;
             pattern++;
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_NOT_LITERAL_IGNORE):
             TRACE(("|%p|%p|NOT_LITERAL_IGNORE %d\n",
                    pattern, ptr, *pattern));
             if (ptr >= end ||
-                sre_lower_ascii(*ptr) == *pattern)
+                sre_lower_ascii(SRE_READ_CHAR(ptr)) == *pattern)
                 RETURN_FAILURE;
             pattern++;
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_NOT_LITERAL_UNI_IGNORE):
             TRACE(("|%p|%p|NOT_LITERAL_UNI_IGNORE %d\n",
                    pattern, ptr, *pattern));
             if (ptr >= end ||
-                sre_lower_unicode(*ptr) == *pattern)
+                sre_lower_unicode(SRE_READ_CHAR(ptr)) == *pattern)
                 RETURN_FAILURE;
             pattern++;
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_NOT_LITERAL_LOC_IGNORE):
             TRACE(("|%p|%p|NOT_LITERAL_LOC_IGNORE %d\n",
                    pattern, ptr, *pattern));
             if (ptr >= end
-                || char_loc_ignore(*pattern, *ptr))
+                || char_loc_ignore(*pattern, SRE_READ_CHAR(ptr)))
                 RETURN_FAILURE;
             pattern++;
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_IN_IGNORE):
             TRACE(("|%p|%p|IN_IGNORE\n", pattern, ptr));
             if (ptr >= end
                 || !SRE(charset)(state, pattern+1,
-                                 (SRE_CODE)sre_lower_ascii(*ptr)))
+                                 (SRE_CODE)sre_lower_ascii(
+                                     SRE_READ_CHAR(ptr))))
                 RETURN_FAILURE;
             pattern += pattern[0];
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_IN_UNI_IGNORE):
             TRACE(("|%p|%p|IN_UNI_IGNORE\n", pattern, ptr));
             if (ptr >= end
                 || !SRE(charset)(state, pattern+1,
-                                 (SRE_CODE)sre_lower_unicode(*ptr)))
+                                 (SRE_CODE)sre_lower_unicode(
+                                     SRE_READ_CHAR(ptr))))
                 RETURN_FAILURE;
             pattern += pattern[0];
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_IN_LOC_IGNORE):
             TRACE(("|%p|%p|IN_LOC_IGNORE\n", pattern, ptr));
             if (ptr >= end
-                || !SRE(charset_loc_ignore)(state, pattern+1, *ptr))
+                || !SRE(charset_loc_ignore)(state, pattern+1,
+                                            SRE_READ_CHAR(ptr)))
                 RETURN_FAILURE;
             pattern += pattern[0];
-            ptr++;
+            SRE_SKIP_CHAR(ptr);
             DISPATCH;
 
         TARGET(SRE_OP_JUMP):
@@ -920,7 +1129,20 @@ dispatch:
             LASTMARK_SAVE();
             if (state->save_marks)
                 MARK_PUSH(ctx->lastmark);
+#if SRE_UTF8
+            if (ptr < end)
+                ctx->u.chr = SRE_CHAR_AT(ptr);
+#endif
             for (; pattern[0]; pattern += pattern[0]) {
+#if SRE_UTF8
+                if (pattern[1] == SRE_OP_LITERAL &&
+                    (ptr >= end || ctx->u.chr != pattern[2]))
+                    continue;
+                if (pattern[1] == SRE_OP_IN &&
+                    (ptr >= end ||
+                     !SRE(charset)(state, pattern + 3, ctx->u.chr)))
+                    continue;
+#else
                 if (pattern[1] == SRE_OP_LITERAL &&
                     (ptr >= end ||
                      (SRE_CODE) *ptr != pattern[2]))
@@ -930,6 +1152,7 @@ dispatch:
                      !SRE(charset)(state, pattern + 3,
                                    (SRE_CODE) *ptr)))
                     continue;
+#endif
                 state->ptr = ptr;
                 DO_JUMP(JUMP_BRANCH, jump_branch, pattern+1);
                 if (ret) {
@@ -959,7 +1182,8 @@ dispatch:
             TRACE(("|%p|%p|REPEAT_ONE %d %d\n", pattern, ptr,
                    pattern[1], pattern[2]));
 
-            if ((Py_ssize_t) pattern[1] > end - ptr)
+            if ((Py_ssize_t) pattern[1] > end - ptr ||
+                !SRE_HAS_CHARS(ptr, end, (Py_ssize_t) pattern[1]))
                 RETURN_FAILURE; /* cannot match */
 
             state->ptr = ptr;
@@ -967,15 +1191,16 @@ dispatch:
             ret = SRE(count)(state, pattern+3, pattern[2]);
             RETURN_ON_ERROR(ret);
             DATA_LOOKUP_AT(SRE(match_context), ctx, ctx_pos);
-            ctx->count = ret;
-            ptr += ctx->count;
+            ptr += ret;
 
-            /* when we arrive here, count contains the number of
-               matches, and ptr points to the tail of the target
+            /* when we arrive here, ptr points to the tail of the target
                string.  check if the rest of the pattern matches,
-               and backtrack if not. */
+               and backtrack if not.  count is set to the number of
+               SRE_CHAR units that can be given back: the distance
+               between ptr and the end of the mandatory repetitions. */
 
-            if (ctx->count < (Py_ssize_t) pattern[1])
+            ctx->count = SRE(surplus)(state, ptr - ret, ret, pattern);
+            if (ctx->count < 0)
                 RETURN_FAILURE;
 
             if (pattern[pattern[0]] == SRE_OP_SUCCESS &&
@@ -996,12 +1221,8 @@ dispatch:
                    the rest of the pattern cannot possibly match */
                 ctx->u.chr = pattern[pattern[0]+1];
                 for (;;) {
-                    while (ctx->count >= (Py_ssize_t) pattern[1] &&
-                           (ptr >= end || *ptr != ctx->u.chr)) {
-                        ptr--;
-                        ctx->count--;
-                    }
-                    if (ctx->count < (Py_ssize_t) pattern[1])
+                    SRE_TAIL_SEEK(ptr, end, ctx->count, ctx->u.chr);
+                    if (ctx->count < 0)
                         break;
                     state->ptr = ptr;
                     DO_JUMP(JUMP_REPEAT_ONE_1, jump_repeat_one_1,
@@ -1023,7 +1244,7 @@ dispatch:
                     MARK_POP_DISCARD(ctx->lastmark);
             } else {
                 /* general case */
-                while (ctx->count >= (Py_ssize_t) pattern[1]) {
+                while (ctx->count >= 0) {
                     state->ptr = ptr;
                     DO_JUMP(JUMP_REPEAT_ONE_2, jump_repeat_one_2,
                             pattern+pattern[0]);
@@ -1037,8 +1258,7 @@ dispatch:
                         MARK_POP_KEEP(ctx->lastmark);
                     LASTMARK_RESTORE();
 
-                    ptr--;
-                    ctx->count--;
+                    SRE_REPEAT_BACK(ptr, ctx->count);
                 }
                 if (state->save_marks)
                     MARK_POP_DISCARD(ctx->lastmark);
@@ -1058,7 +1278,8 @@ dispatch:
             TRACE(("|%p|%p|MIN_REPEAT_ONE %d %d\n", pattern, ptr,
                    pattern[1], pattern[2]));
 
-            if ((Py_ssize_t) pattern[1] > end - ptr)
+            if ((Py_ssize_t) pattern[1] > end - ptr ||
+                !SRE_HAS_CHARS(ptr, end, (Py_ssize_t) pattern[1]))
                 RETURN_FAILURE; /* cannot match */
 
             state->ptr = ptr;
@@ -1070,12 +1291,13 @@ dispatch:
                 ret = SRE(count)(state, pattern+3, pattern[1]);
                 RETURN_ON_ERROR(ret);
                 DATA_LOOKUP_AT(SRE(match_context), ctx, ctx_pos);
-                if (ret < (Py_ssize_t) pattern[1])
+                if (SRE(surplus)(state, ptr, ret, pattern) < 0)
                     /* didn't match minimum number of times */
                     RETURN_FAILURE;
-                /* advance past minimum matches of repeat */
-                ctx->count = ret;
-                ptr += ctx->count;
+                /* advance past minimum matches of repeat.  here count
+                   is the number of repetitions, unlike in REPEAT_ONE */
+                ctx->count = SRE_UTF8 ? (Py_ssize_t) pattern[1] : ret;
+                ptr += ret;
             }
 
             if (pattern[pattern[0]] == SRE_OP_SUCCESS &&
@@ -1114,8 +1336,8 @@ dispatch:
                     DATA_LOOKUP_AT(SRE(match_context), ctx, ctx_pos);
                     if (ret == 0)
                         break;
-                    assert(ret == 1);
-                    ptr++;
+                    assert(ret == SRE_NEXT(ptr) - ptr);
+                    ptr = SRE_NEXT(ptr);
                     ctx->count++;
                 }
                 if (state->save_marks)
@@ -1138,7 +1360,9 @@ dispatch:
             TRACE(("|%p|%p|POSSESSIVE_REPEAT_ONE %d %d\n", pattern,
                    ptr, pattern[1], pattern[2]));
 
-            if (ptr + pattern[1] > end) {
+            if (ptr + pattern[1] > end ||
+                !SRE_HAS_CHARS(ptr, end, (Py_ssize_t) pattern[1]))
+            {
                 RETURN_FAILURE; /* cannot match */
             }
 
@@ -1147,16 +1371,15 @@ dispatch:
             ret = SRE(count)(state, pattern + 3, pattern[2]);
             RETURN_ON_ERROR(ret);
             DATA_LOOKUP_AT(SRE(match_context), ctx, ctx_pos);
-            ctx->count = ret;
-            ptr += ctx->count;
+            ptr += ret;
 
-            /* when we arrive here, count contains the number of
-               matches, and ptr points to the tail of the target
+            /* when we arrive here, ret is the number of SRE_CHAR
+               units matched, and ptr points to the tail of the target
                string.  check if the rest of the pattern matches,
                and fail if not. */
 
             /* Test for not enough repetitions in match */
-            if (ctx->count < (Py_ssize_t) pattern[1]) {
+            if (SRE(surplus)(state, ptr - ret, ret, pattern) < 0) {
                 RETURN_FAILURE;
             }
 
@@ -1562,10 +1785,11 @@ dispatch:
                         RETURN_FAILURE;
                     while (p < e) {
                         if (ptr >= end ||
-                            sre_lower_unicode(*ptr) != sre_lower_unicode(*p))
+                            sre_lower_unicode(SRE_CHAR_AT(ptr)) !=
+                                sre_lower_unicode(SRE_CHAR_AT(p)))
                             RETURN_FAILURE;
-                        p++;
-                        ptr++;
+                        p = SRE_NEXT(p);
+                        ptr = SRE_NEXT(ptr);
                     }
                 }
             }
@@ -1587,10 +1811,11 @@ dispatch:
                         RETURN_FAILURE;
                     while (p < e) {
                         if (ptr >= end ||
-                            sre_lower_locale(*ptr) != sre_lower_locale(*p))
+                            sre_lower_locale(SRE_CHAR_AT(ptr)) !=
+                                sre_lower_locale(SRE_CHAR_AT(p)))
                             RETURN_FAILURE;
-                        p++;
-                        ptr++;
+                        p = SRE_NEXT(p);
+                        ptr = SRE_NEXT(ptr);
                     }
                 }
             }
@@ -1625,7 +1850,10 @@ dispatch:
                    ptr, pattern[1]));
             if ((uintptr_t)(ptr - (SRE_CHAR *)state->beginning) < pattern[1])
                 RETURN_FAILURE;
-            state->ptr = ptr - pattern[1];
+            back = SRE_SKIP(ptr, -(Py_ssize_t)pattern[1]);
+            if (back == NULL)
+                RETURN_FAILURE;
+            state->ptr = back;
             DO_JUMP0(JUMP_ASSERT, jump_assert, pattern+2);
             RETURN_ON_FAILURE(ret);
             pattern += pattern[0];
@@ -1636,8 +1864,10 @@ dispatch:
             /* <ASSERT_NOT> <skip> <back> <pattern> */
             TRACE(("|%p|%p|ASSERT_NOT %d\n", pattern,
                    ptr, pattern[1]));
-            if ((uintptr_t)(ptr - (SRE_CHAR *)state->beginning) >= pattern[1]) {
-                state->ptr = ptr - pattern[1];
+            if ((uintptr_t)(ptr - (SRE_CHAR *)state->beginning) >= pattern[1] &&
+                (back = SRE_SKIP(ptr, -(Py_ssize_t)pattern[1])) != NULL)
+            {
+                state->ptr = back;
                 LASTMARK_SAVE();
                 if (state->save_marks)
                     MARK_PUSH(ctx->lastmark);
@@ -1749,7 +1979,13 @@ exit:
 #define RESET_CAPTURE_GROUP() \
     do { state->lastmark = state->lastindex = -1; } while (0)
 
+#if SRE_UTF8
+/* Not inlined in sre_search(), to keep the code of the UCS1 engine
+   as it was. */
+static Py_NO_INLINE Py_ssize_t
+#else
 LOCAL(Py_ssize_t)
+#endif
 SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
 {
     SRE_CHAR* ptr = (SRE_CHAR *)state->start;
@@ -1772,15 +2008,22 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
 
         flags = pattern[2];
 
-        if (pattern[3] && (uintptr_t)(end - ptr) < pattern[3]) {
+        if (pattern[3] &&
+            ((uintptr_t)(end - ptr) < pattern[3] ||
+             !SRE_HAS_CHARS(ptr, end, (Py_ssize_t) pattern[3])))
+        {
             TRACE(("reject (got %tu chars, need %zu)\n",
                    end - ptr, (size_t) pattern[3]));
             return 0;
         }
-        if (pattern[3] > 1) {
+        if (pattern[3] > 1 &&
+            /* a prefix or charset search does not use the adjusted end */
+            !(SRE_UTF8 && (flags & SRE_INFO_PREFIX ? pattern[5]
+                                                   : flags & SRE_INFO_CHARSET)))
+        {
             /* adjust end point (but make sure we leave at least one
                character in there, so literal search will work) */
-            end -= pattern[3] - 1;
+            end = (SRE_CHAR *)SRE_SKIP(end, 1 - (Py_ssize_t)pattern[3]);
             if (end <= ptr)
                 end = ptr;
         }
@@ -1806,27 +2049,40 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
 
     if (prefix_len == 1) {
         /* pattern starts with a literal character */
+#if SRE_UTF8
+        Py_UCS1 first[4];
+        Py_ssize_t width;       /* number of SRE_CHAR units of the character */
+        if (prefix[0] > 0x10ffff)
+            return 0; /* literal can't match: not a code point */
+        width = _PyUnicode_WriteUTF8Char(first, prefix[0]) - first;
+#else
+        const Py_ssize_t width = 1;
         SRE_CHAR c = (SRE_CHAR) prefix[0];
-#if SIZEOF_SRE_CHAR < 4
         if ((SRE_CODE) c != prefix[0])
             return 0; /* literal can't match: doesn't fit in char width */
 #endif
         end = (SRE_CHAR *)state->end;
         state->must_advance = 0;
         while (ptr < end) {
+#if SRE_UTF8
+            ptr = (SRE_CHAR *)sre_utf8_find_char(ptr, end, first, width);
+            if (ptr == NULL)
+                return 0;
+#else
             while (*ptr != c) {
                 if (++ptr >= end)
                     return 0;
             }
+#endif
             TRACE(("|%p|%p|SEARCH LITERAL\n", pattern, ptr));
             state->start = ptr;
-            state->ptr = ptr + prefix_skip;
+            state->ptr = ptr + prefix_skip * width;
             if (flags & SRE_INFO_LITERAL)
                 return 1; /* we got all of it */
             status = SRE(match)(state, pattern + 2*prefix_skip, 0);
             if (status != 0)
                 return status;
-            ++ptr;
+            ptr += width;
             RESET_CAPTURE_GROUP();
         }
         return 0;
@@ -1840,12 +2096,46 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
         end = (SRE_CHAR *)state->end;
         if (prefix_len > end - ptr)
             return 0;
-#if SIZEOF_SRE_CHAR < 4
+#if SRE_UTF8
+        /* number of bytes of prefix[:prefix_len-1] and prefix[:prefix_skip] */
+        Py_ssize_t head_units = 0, skip_units = 0;
+        /* the first find_chars characters of the prefix, encoded;
+           find_last is the offset of the last of them */
+        Py_UCS1 find_buf[32];
+        Py_ssize_t find_len = 0, find_last = 0, find_chars = 0;
+        for (i = 0; i < prefix_len; i++) {
+            int w;
+            if (prefix[i] > 0x10ffff)
+                return 0; /* literal can't match: not a code point */
+            w = sre_utf8_cplen(prefix[i]);
+            if (find_chars == i &&
+                find_len + w <= (Py_ssize_t)sizeof(find_buf))
+            {
+                find_last = find_len;
+                _PyUnicode_WriteUTF8Char(find_buf + find_len, prefix[i]);
+                find_len += w;
+                find_chars++;
+            }
+            if (i < prefix_len - 1)
+                head_units += w;
+            if (i < prefix_skip)
+                skip_units += w;
+        }
+#else
         for (i = 0; i < prefix_len; i++)
             if ((SRE_CODE)(SRE_CHAR) prefix[i] != prefix[i])
                 return 0; /* literal can't match: doesn't fit in char width */
 #endif
         while (ptr < end) {
+#if SRE_UTF8
+            /* search the start of the prefix as bytes, and continue
+               with its last character */
+            ptr = (SRE_CHAR *)sre_utf8_find(ptr, end, find_buf, find_len);
+            if (ptr == NULL)
+                return 0;
+            ptr += find_last;
+            i = find_chars - 1;
+#else
             SRE_CHAR c = (SRE_CHAR) prefix[0];
             while (*ptr++ != c) {
                 if (ptr >= end)
@@ -1853,27 +2143,35 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
             }
             if (ptr >= end)
                 return 0;
-
             i = 1;
+#endif
+
             state->must_advance = 0;
             do {
-                if (*ptr == (SRE_CHAR) prefix[i]) {
+                if (SRE_CHAR_AT(ptr) == prefix[i]) {
                     if (++i != prefix_len) {
-                        if (++ptr >= end)
+                        ptr = SRE_NEXT(ptr);
+                        if (ptr >= end)
                             return 0;
                         continue;
                     }
                     /* found a potential match */
                     TRACE(("|%p|%p|SEARCH SCAN\n", pattern, ptr));
+#if SRE_UTF8
+                    state->start = ptr - head_units;
+                    state->ptr = ptr - head_units + skip_units;
+#else
                     state->start = ptr - (prefix_len - 1);
                     state->ptr = ptr - (prefix_len - prefix_skip - 1);
+#endif
                     if (flags & SRE_INFO_LITERAL)
                         return 1; /* we got all of it */
                     status = SRE(match)(state, pattern + 2*prefix_skip, 0);
                     if (status != 0)
                         return status;
                     /* close but no cigar -- try again */
-                    if (++ptr >= end)
+                    ptr = SRE_NEXT(ptr);
+                    if (ptr >= end)
                         return 0;
                     RESET_CAPTURE_GROUP();
                 }
@@ -1887,9 +2185,30 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
         /* pattern starts with a character from a known set */
         end = (SRE_CHAR *)state->end;
         state->must_advance = 0;
+#if SRE_UTF8
+        int ascii_set = sre_utf8_charset_is_ascii(charset);
+#endif
         for (;;) {
+#if SRE_UTF8
+            if (ascii_set) {
+                /* only an ASCII byte (a whole character) can match */
+                while (ptr < end && (*ptr >= 0x80 ||
+                                     !SRE(charset)(state, charset, *ptr)))
+                    ptr++;
+            }
+            else {
+                while (ptr < end) {
+                    SRE_CODE ch;
+                    const SRE_CHAR *next = sre_utf8_next(ptr, &ch);
+                    if (SRE(charset)(state, charset, ch))
+                        break;
+                    ptr = (SRE_CHAR *)next;
+                }
+            }
+#else
             while (ptr < end && !SRE(charset)(state, charset, *ptr))
                 ptr++;
+#endif
             if (ptr >= end)
                 return 0;
             TRACE(("|%p|%p|SEARCH CHARSET\n", pattern, ptr));
@@ -1898,7 +2217,7 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
             status = SRE(match)(state, pattern, 0);
             if (status != 0)
                 break;
-            ptr++;
+            ptr = SRE_NEXT(ptr);
             RESET_CAPTURE_GROUP();
         }
     } else {
@@ -1916,7 +2235,7 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
             return 0;
         }
         while (status == 0 && ptr < end) {
-            ptr++;
+            ptr = SRE_NEXT(ptr);
             RESET_CAPTURE_GROUP();
             TRACE(("|%p|%p|SEARCH\n", pattern, ptr));
             state->start = state->ptr = ptr;
@@ -1928,8 +2247,19 @@ SRE(search)(SRE_STATE* state, SRE_CODE* pattern)
 }
 
 #undef SRE_CHAR
-#undef SIZEOF_SRE_CHAR
 #undef SRE
+#undef SRE_UTF8
+#undef SRE_CHAR_AT
+#undef SRE_CHAR_BEFORE
+#undef SRE_NEXT
+#undef SRE_PREV
+#undef SRE_COUNT_WHILE
+#undef SRE_REPEAT_BACK
+#undef SRE_TAIL_SEEK
+#undef SRE_READ_CHAR
+#undef SRE_SKIP_CHAR
+#undef SRE_SKIP
+#undef SRE_HAS_CHARS
 
 /* vim:ts=4:sw=4:et
 */

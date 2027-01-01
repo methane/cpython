@@ -2099,13 +2099,14 @@ class TestSpecializer(TestBase):
 
         def binary_subscr_str_int_non_compact():
             for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
-                a = "바이트코드_특수화"
+                a = "바이트코드_특수화\xe9\U0001f600"
                 for idx, expected in enumerate(a):
                     self.assertEqual(a[idx], expected)
 
         binary_subscr_str_int_non_compact()
         self.assert_specialized(binary_subscr_str_int_non_compact, "BINARY_OP_SUBSCR_USTR_INT")
         self.assert_no_opcode(binary_subscr_str_int_non_compact, "BINARY_OP_SUBSCR_STR_INT")
+        self.assert_no_opcode(binary_subscr_str_int_non_compact, "BINARY_OP")
 
         def binary_subscr_getitems():
             class C:

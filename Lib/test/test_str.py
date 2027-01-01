@@ -214,7 +214,7 @@ class StrTest(string_tests.StringLikeTest,
                 self.assertRaises(TypeError, cls)
 
     def test_iteration(self):
-        cases = ['abc', '🚀🚀🚀', "\u1111\u2222\u3333"]
+        cases = ['abc', '🚀🚀🚀', "\u1111\u2222\u3333", "\x7f\x80\xff\u0100"]
         for case in cases:
             with self.subTest(string=case):
                 self.assertEqual(case, "".join(iter(case)))
@@ -290,6 +290,83 @@ class StrTest(string_tests.StringLikeTest,
                 haystack = c * 1000 + x * 2000 + needle
                 self.assertEqual(haystack.find(needle), 3000)
                 self.assertEqual(haystack.count(needle), 1)
+
+    def test_find_frequent_utf8_bytes(self):
+        # The last bytes of the UTF-8 encoded substring are frequent in the
+        # string: U+3041 is e3 81 81, U+3042 is e3 81 82, U+3081 is e3 82 81,
+        # U+0101 is c4 81 and U+0441 is d1 81.
+        for sub in '\u3041', '\u0101', '\u3081\u3041', 'a\u3041':
+            for fill in '\u3042', '\u3081', '\u0441', 'a\u3081':
+                for n in [*range(40), 63, 64, 65, 100, 250, 1000]:
+                    s = fill * n
+                    t = s + sub + s + sub + s
+                    with self.subTest(sub=sub, fill=fill, n=n):
+                        self.assertEqual(s.find(sub), -1)
+                        self.assertEqual(s.rfind(sub), -1)
+                        self.assertEqual(s.count(sub), 0)
+                        self.assertNotIn(sub, s)
+                        self.assertEqual(t.find(sub), len(s))
+                        self.assertEqual(t.rfind(sub), len(s + sub + s))
+                        self.assertEqual(t.count(sub), 2)
+                        self.assertEqual(t.split(sub), [s, s, s])
+                        self.assertEqual(t.rpartition(sub),
+                                         (s + sub + s, sub, s))
+                        self.assertEqual(t.replace(sub, ''), s * 3)
+
+    def test_count_utf8_character(self):
+        # Occurrences of a non-ASCII character which are near to each other
+        # are counted without being searched one by one.  The UTF-8 encoding
+        # of the other characters differs from it by a single byte.
+        for sub, others in (
+            ('\xe9', '\xe8\u0129'),
+            ('\u3042', '\u3041\u3082\u4042'),
+            ('\U0001f600', '\U0001f601\U0001f640\U0002f600\U0005f600'),
+        ):
+            for fill in ('a', *others):
+                for gap in (0, 1, 2, 59, 60, 61, 79, 80, 81, 119, 120, 121,
+                            236, 237, 238, 239, 240, 241, 500):
+                    for n in (1, 2, 3, 130):
+                        s = (sub + fill * gap) * n
+                        with self.subTest(sub=sub, fill=fill, gap=gap, n=n):
+                            self.assertEqual(s.count(sub), n)
+                            self.assertEqual(s.count(sub, 1), n - 1)
+                            self.assertEqual(s.count(sub, 0, -1),
+                                             n if gap else n - 1)
+                            self.assertEqual((s + sub).count(sub), n + 1)
+                            self.assertEqual(s.count(fill), gap * n)
+                            self.assertEqual(s.replace(sub, ''),
+                                             fill * (gap * n))
+                            self.assertEqual(
+                                s.replace(sub, '', n - 1),
+                                fill * (gap * (n - 1)) + s[-gap - 1:])
+
+    def test_find_short_utf8_substring(self):
+        # In a long string, a substring of a few non-ASCII characters is
+        # searched as a short one, although its UTF-8 encoding is longer.
+        for base in 0xc0, 0x3041, 0x1f600:
+            text = ''.join(chr(base + i * 7 % 60) for i in range(20000))
+            x = chr(base + 61)
+            for m in range(1, 9):
+                sub = x * m
+                nearly = x * (m - 1) + chr(base)
+                s = text + nearly + sub + text + nearly + sub
+                first = len(text) + m
+                with self.subTest(base=hex(base), m=m):
+                    self.assertEqual(text.find(sub), -1)
+                    self.assertEqual(text.count(sub), 0)
+                    self.assertNotIn(sub, text)
+                    self.assertEqual(s.find(sub), first)
+                    self.assertEqual(s.find(sub, first + 1), 2 * first + m)
+                    self.assertEqual(s.rfind(sub), 2 * first + m)
+                    self.assertEqual(s.count(sub), 2)
+                    self.assertEqual(s.count(sub, first + 1), 1)
+                    self.assertIn(sub, s)
+                    self.assertEqual(s.split(sub),
+                                     [text + nearly, text + nearly, ''])
+                    self.assertEqual(s.replace(sub, '', 1),
+                                     text + nearly + text + nearly + sub)
+                    self.assertEqual(s.partition(sub),
+                                     (text + nearly, sub, text + nearly + sub))
 
     def test_find(self):
         string_tests.StringLikeTest.test_find(self)
@@ -521,6 +598,88 @@ class StrTest(string_tests.StringLikeTest,
                 self.checkequal([left, right],
                                 left + delim * 2 + right, 'split', delim *2)
 
+        # An instance of a subclass is only returned as is if the separator
+        # is longer or wider than the string.
+        s = StrSubclass('abc')
+        for sep in 'x', '\xe9', 'b\xe9':
+            for maxsplit in -1, 0, 1:
+                self.assertIs(type(s.split(sep, maxsplit)[0]), str)
+                self.assertIs(type(s.rsplit(sep, maxsplit)[0]), str)
+        for sep in 'abcd', '\u20ac':
+            self.assertIs(s.split(sep)[0], s)
+            self.assertIs(s.rsplit(sep)[0], s)
+
+    def test_split_whitespace_characters(self):
+        # Without separator, str.split() and str.rsplit() split at the
+        # characters for which str.isspace() is true.  The UTF-8 encoding of
+        # the characters of the words share bytes with whitespace characters.
+        word = ('\u30c0\u3040\u0100\u2010\u1681\x86\u20ac\U00010000'
+                '\ue000\u4000\u3001\xa1\u1fff\u2060\u2fff')
+        self.assertFalse(any(c.isspace() for c in word))
+        spaces = []
+        for i in (*range(0x3200), 0x4000, 0x8000, 0xa000, 0xd7ff, 0xd800,
+                  0xdfff, 0xe000, 0xfeff, 0xffff, 0x10000, 0x10ffff):
+            c = chr(i)
+            s = word + c + word + c + c + word
+            if c.isspace():
+                spaces.append(i)
+                expected = [word] * 3
+                self.assertEqual(s.split(None, 1),
+                                 [word, word + c + c + word], hex(i))
+                self.assertEqual(s.rsplit(None, 1),
+                                 [word + c + word, word], hex(i))
+                self.assertEqual((c + s + c).split(), expected, hex(i))
+                self.assertEqual((c + s + c).rsplit(), expected, hex(i))
+                for w in word:
+                    self.assertEqual((w + c + w).split(), [w, w], hex(i))
+                    self.assertEqual((w + c + w).rsplit(), [w, w], hex(i))
+            else:
+                expected = [s]
+                self.assertEqual(s.split(None, 1), expected, hex(i))
+                self.assertEqual(s.rsplit(None, 1), expected, hex(i))
+            self.assertEqual(s.split(), expected, hex(i))
+            self.assertEqual(s.rsplit(), expected, hex(i))
+        self.assertEqual(spaces, [
+            *range(0x09, 0x0e), *range(0x1c, 0x21), 0x85, 0xa0, 0x1680,
+            *range(0x2000, 0x200b), 0x2028, 0x2029, 0x202f, 0x205f, 0x3000])
+        # The characters above U+3000 are not looked up.
+        s = ''.join(map(chr, range(0x3001, sys.maxunicode + 1)))
+        self.assertFalse(any(map(str.isspace, s)))
+        self.assertEqual(s.split(), [s])
+        self.assertEqual(s.rsplit(), [s])
+
+    def test_splitlines_characters(self):
+        # The line boundaries do not depend on their position in the string.
+        # The other characters of the lines are control characters or share
+        # the first byte of their UTF-8 encoding with a line boundary.
+        boundaries = '\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029'
+        line = '\0\x01\t\x1b\x1f\x7f\x80\x84\x86\xa9\u2000\u2027\u202a\u3042'
+        self.assertEqual(line.splitlines(), [line])
+        for i in (*range(0x3200), 0xd800, 0xdfff, 0xffff, 0x10000, 0x10ffff):
+            c = chr(i)
+            for pad in range(9):
+                first = 'x' * pad + line
+                s = first + c + line
+                if c in boundaries:
+                    self.assertEqual(s.splitlines(), [first, line], hex(i))
+                    self.assertEqual(s.splitlines(True), [first + c, line],
+                                     hex(i))
+                else:
+                    self.assertEqual(s.splitlines(), [s], hex(i))
+                    self.assertEqual(s.splitlines(True), [s], hex(i))
+                # at the end of the string
+                self.assertEqual((first + c).splitlines(),
+                                 [first] if c in boundaries else [first + c],
+                                 hex(i))
+                self.assertEqual((first + c).splitlines(True), [first + c],
+                                 hex(i))
+        for pad in range(9):
+            first = 'x' * pad + line
+            self.assertEqual((first + '\r\n' + line + '\n\r').splitlines(True),
+                             [first + '\r\n', line + '\n', '\r'])
+            self.assertEqual((first + '\u2028\r\n\x85').splitlines(),
+                             [first, '', ''])
+
     def test_rsplit(self):
         string_tests.StringLikeTest.test_rsplit(self)
         # test mixed kinds
@@ -607,6 +766,25 @@ class StrTest(string_tests.StringLikeTest,
         self.checkraises(TypeError, ' ', 'join', [1, 2, 3])
         self.checkraises(TypeError, ' ', 'join', ['1', '2', 3])
 
+    def test_join_width(self):
+        # The result is as narrow as its items and the separator allow.
+        chars = ['a', '\xe9', '\u20ac', '\U0001f600', '\udc80']
+        for sep in ['', *chars]:
+            for a in chars:
+                for b in chars:
+                    with self.subTest(sep=sep, a=a, b=b):
+                        parts = [a, StrSubclass(b), 'x']
+                        s = sep.join(parts)
+                        self.assertIs(type(s), str)
+                        self.assertEqual(list(s), list(a + sep + b + sep + 'x'))
+                        self.assertEqual(s.isascii(), (a + sep + b).isascii())
+                        if '\udc80' in (sep, a, b):
+                            self.assertRaises(UnicodeEncodeError, s.encode)
+                        else:
+                            self.assertEqual(
+                                s.encode(),
+                                sep.encode().join(p.encode() for p in parts))
+
     @unittest.skipIf(sys.maxsize > 2**32,
         'needs too much memory on a 64-bit platform')
     def test_join_overflow(self):
@@ -646,7 +824,7 @@ class StrTest(string_tests.StringLikeTest,
     @support.nomemtest
     def test_replace_oom(self):
         # https://github.com/python/cpython/issues/152228
-        s1 = "轘" * 4
+        s1 = "轘&" * 4
         s2 = "&"
         s3 = "&amp;"
         with self.assertRaises(MemoryError):
@@ -1072,6 +1250,53 @@ class StrTest(string_tests.StringLikeTest,
             self.assertRaises(OverflowError, s.upper)
         finally:
             del s
+
+    def test_case_conversion_mixed(self):
+        # ASCII and non-ASCII characters next to each other, with special
+        # casing, a final sigma, an astral character and a lone surrogate.
+        s = 'aZ\xdf \u0130x\u01c5y \u03a3\u03c3 a\u03a3 9z\U00010428\ud800'
+        self.assertEqual(
+            s.upper(),
+            'AZSS \u0130X\u01c4Y \u03a3\u03a3 A\u03a3 9Z\U00010400\ud800')
+        self.assertEqual(
+            s.lower(),
+            'az\xdf i\u0307x\u01c6y \u03c3\u03c3 a\u03c2 9z\U00010428\ud800')
+        self.assertEqual(
+            s.casefold(),
+            'azss i\u0307x\u01c6y \u03c3\u03c3 a\u03c3 9z\U00010428\ud800')
+        self.assertEqual(
+            s.title(),
+            'Az\xdf \u0130x\u01c6y \u03a3\u03c3 A\u03c2 9Z\U00010428\ud800')
+        self.assertEqual(
+            s.capitalize(),
+            'Az\xdf i\u0307x\u01c6y \u03c3\u03c3 a\u03c2 9z\U00010428\ud800')
+        self.assertEqual(
+            s.swapcase(),
+            'AzSS i\u0307X\u01c5Y \u03c3\u03a3 A\u03c2 9Z\U00010400\ud800')
+        for method in (str.upper, str.lower, str.casefold, str.title,
+                       str.capitalize, str.swapcase):
+            result = method(s)
+            self.assertEqual(len(result), len(list(result)))
+            self.assertEqual(result.encode('utf-8', 'surrogatepass')
+                             .decode('utf-8', 'surrogatepass'), result)
+
+    def test_extended_slice_width(self):
+        # A stepped slice is as narrow as the characters it selects.
+        s = 'a\xe9b\u20acc\U0001f600d\udc80e'
+        self.assertEqual(s[::2], 'abcde')
+        self.assertTrue(s[::2].isascii())
+        self.assertEqual(s[1::2], '\xe9\u20ac\U0001f600\udc80')
+        self.assertEqual(s[1:5:2].encode(), b'\xc3\xa9\xe2\x82\xac')
+        self.assertRaises(UnicodeEncodeError, s[1::2].encode)
+        self.assertEqual(s[1:2:2], '\xe9')
+        for text in s, s * 40:
+            chars = list(text)
+            for step in (2, 3, 7, 17, 100, -1, -2, -17, -100):
+                for start in (None, 0, 1, 70, -1, -70):
+                    for stop in (None, 0, 1, 30, -1, -30):
+                        self.assertEqual(text[start:stop:step],
+                                         ''.join(chars[start:stop:step]),
+                                         (len(text), start, stop, step))
 
     def test_contains(self):
         # Testing Unicode contains method
@@ -1898,6 +2123,23 @@ class StrTest(string_tests.StringLikeTest,
                                     'ill-formed sequence'):
             b'+@'.decode('utf-7')
 
+    def test_latin1_within_ascii_runs(self):
+        # ASCII runs are copied; check the other characters at every
+        # alignment.
+        every = bytes(range(256))
+        self.assertEqual(every.decode('latin-1'), ''.join(map(chr, range(256))))
+        self.assertEqual(every.decode('latin-1').encode('latin-1'), every)
+        for before in range(18):
+            for after in (0, 1, 7, 8, 9, 17):
+                for middle in b'\x80', b'\xe9\xff', b'\xff' * 9:
+                    data = b'a' * before + middle + b'b' * after
+                    text = data.decode('latin-1')
+                    self.assertEqual(len(text), len(data))
+                    self.assertEqual(list(map(ord, text)), list(data))
+                    self.assertEqual(text.encode('latin-1'), data)
+                    self.assertEqual(text.encode('utf-8').decode('utf-8')
+                                     .encode('latin-1'), data)
+
     def test_codecs_utf8(self):
         self.assertEqual(''.encode('utf-8'), b'')
         self.assertEqual('\u20ac'.encode('utf-8'), b'\xe2\x82\xac')
@@ -2004,6 +2246,68 @@ class StrTest(string_tests.StringLikeTest,
         # there is nothing to copy.
         d = datetime.datetime(2013, 11, 10, 14, 20, 59)
         self.assertEqual(d.strftime('%z'), '')
+
+    def test_utf8_decode_errors_between_valid_text(self):
+        # Valid text is copied in bulk around invalid and truncated sequences.
+        text = 'a\xe9\u20ac\U0001f600' * 5
+        data = text.encode()
+        bad = data + b'\xff' + data
+        with self.assertRaises(UnicodeDecodeError) as cm:
+            bad.decode()
+        self.assertEqual((cm.exception.start, cm.exception.end),
+                         (len(data), len(data) + 1))
+        self.assertEqual(bad.decode('utf-8', 'replace'), text + '\ufffd' + text)
+        self.assertEqual(bad.decode('utf-8', 'ignore'), text + text)
+        self.assertEqual(bad.decode('utf-8', 'surrogateescape'),
+                         text + '\udcff' + text)
+        self.assertEqual(bad.decode('utf-8', 'backslashreplace'),
+                         text + '\\xff' + text)
+        surrogate = data + b'\xed\xa0\x80' + data
+        self.assertEqual(surrogate.decode('utf-8', 'surrogatepass'),
+                         text + '\ud800' + text)
+        self.assertEqual(surrogate.decode('utf-8', 'replace'),
+                         text + '\ufffd' * 3 + text)
+        with self.assertRaises(UnicodeDecodeError) as cm:
+            (surrogate + b'\xff').decode('utf-8', 'surrogatepass')
+        self.assertEqual(cm.exception.start, len(surrogate))
+        self.assertEqual(cm.exception.args[2], len(data))
+        # A chunk of a stream can end inside a character.
+        for errors in 'strict', 'replace', 'surrogatepass':
+            for i in range(len(data) + 1):
+                decoder = codecs.getincrementaldecoder('utf-8')(errors)
+                first = decoder.decode(data[:i])
+                self.assertTrue(text.startswith(first), i)
+                self.assertEqual(first + decoder.decode(data[i:], True), text)
+                self.assertEqual(data[:i].decode('utf-8', 'ignore'), first)
+
+    def test_utf8_decode_within_ascii_runs(self):
+        # The decoder skips ASCII a word at a time; check sequences at every
+        # alignment, and that invalid ones are still reported precisely.
+        valid = ['\x80', '\xff', '\u0100', '\u07ff', '\u0800', '\ud7ff',
+                 '\ue000', '\uffff', '\U00010000', '\U0010ffff']
+        invalid = [b'\x80', b'\xc0\x80', b'\xc1\xbf', b'\xc2', b'\xe0\x9f\xbf',
+                   b'\xe1\x80', b'\xed\xa0\x80', b'\xf0\x8f\xbf\xbf',
+                   b'\xf0\x90\x80', b'\xf4\x90\x80\x80', b'\xf5\x80\x80\x80',
+                   b'\xff']
+        for before in range(18):
+            for after in (0, 1, 7, 8, 9, 17):
+                prefix, suffix = 'a' * before, 'b' * after
+                for ch in valid:
+                    text = prefix + ch + suffix
+                    decoded = text.encode('utf-8').decode('utf-8')
+                    self.assertEqual(decoded, text)
+                    self.assertEqual(len(decoded), before + 1 + after)
+                    self.assertEqual(max(decoded), max(text))
+                for seq in invalid:
+                    data = prefix.encode() + seq + suffix.encode()
+                    with self.assertRaises(UnicodeDecodeError) as cm:
+                        data.decode('utf-8')
+                    self.assertEqual(cm.exception.start, before, data)
+                    self.assertEqual(data.decode('utf-8', 'ignore'),
+                                     prefix + suffix)
+                data = prefix.encode() + b'\xed\xa0\x80' + suffix.encode()
+                self.assertEqual(data.decode('utf-8', 'surrogatepass'),
+                                 prefix + '\ud800' + suffix)
 
     def test_issue8271(self):
         # Issue #8271: during the decoding of an invalid UTF-8 byte sequence,
@@ -2403,6 +2707,36 @@ class StrTest(string_tests.StringLikeTest,
         for encoding in ('utf-8',):
             self.assertEqual(str(u.encode(encoding),encoding), u)
 
+    def test_utf16_utf32_decode_long(self):
+        # The decoders convert runs of code units; check what ends a run.
+        encodings = ('utf-16', 'utf-16-le', 'utf-16-be',
+                     'utf-32', 'utf-32-le', 'utf-32-be')
+        for n in 1, 1023, 1024, 1025, 3000:
+            for ch in 'a', '\xe9', '\u20ac', '\U0001f600':
+                text = 'x' * n + ch + '\u20ac' * n + ch
+                for encoding in encodings:
+                    with self.subTest(n=n, ch=ch, encoding=encoding):
+                        data = text.encode(encoding)
+                        self.assertEqual(data.decode(encoding), text)
+                        decoder = codecs.getincrementaldecoder(encoding)()
+                        self.assertEqual(decoder.decode(data[:-1]), text[:-1])
+                        self.assertEqual(decoder.decode(data[-1:], True), ch)
+            for encoding, bad in (('utf-16-le', b'\x00\xd8'),
+                                  ('utf-16-be', b'\xdc\x00'),
+                                  ('utf-32-le', b'\x00\xd8\x00\x00'),
+                                  ('utf-32-be', b'\x00\x11\x00\x00')):
+                before, after = 'x' * n, '\xe9' * n
+                data = before.encode(encoding) + bad + after.encode(encoding)
+                with self.subTest(n=n, encoding=encoding):
+                    with self.assertRaises(UnicodeDecodeError) as cm:
+                        data.decode(encoding)
+                    self.assertEqual(cm.exception.start,
+                                     len(before.encode(encoding)))
+                    self.assertEqual(data.decode(encoding, 'replace'),
+                                     before + '\ufffd' + after)
+                    self.assertEqual(data.decode(encoding, 'ignore'),
+                                     before + after)
+
     def test_codecs_charmap(self):
         # 0-127
         s = bytes(range(128))
@@ -2557,10 +2891,10 @@ class StrTest(string_tests.StringLikeTest,
                 char_size = 1  # sizeof(Py_UCS1)
                 struct_size = ascii_struct_size
             elif code < 0x100:
-                char_size = 1  # sizeof(Py_UCS1)
+                char_size = 2  # UTF-8 Latin-1
                 struct_size = compact_struct_size
             elif code < 0x10000:
-                char_size = 2  # sizeof(Py_UCS2)
+                char_size = 3  # UTF-8 U+20AC
                 struct_size = compact_struct_size
             else:
                 char_size = 4  # sizeof(Py_UCS4)
@@ -2578,7 +2912,7 @@ class StrTest(string_tests.StringLikeTest,
                 # self-check
                 self.assertEqual(
                     sys.getsizeof(char * 42),
-                    struct_size + (char_size * (42 + 1))
+                    struct_size + char_size * 42 + 1
                 )
                 self.assertRaises(MemoryError, alloc)
                 self.assertRaises(MemoryError, alloc)
@@ -2590,6 +2924,28 @@ class StrTest(string_tests.StringLikeTest,
         s = S('xxx')
         self.assertEqual("%s" % s, '__str__ overridden')
         self.assertEqual("{}".format(s), '__str__ overridden')
+
+    def test_subclass_copy(self):
+        # The value and its properties survive a round trip through a
+        # subclass instance, whatever the width of the characters.
+        for s in ('', 'a', 'abc', '\xe9', 'caf\xe9', '\u20ac', 'a\u20acb',
+                  '\U0001f600', 'a\U0001f600b', '\udc80', 'a\ud800\udc00b'):
+            with self.subTest(s=s):
+                sub = StrSubclass(s)
+                self.assertIs(type(sub), StrSubclass)
+                copy = str(sub)
+                self.assertIs(type(copy), str)
+                for t in sub, copy:
+                    self.assertEqual(t, s)
+                    self.assertEqual(hash(t), hash(s))
+                    self.assertEqual(len(t), len(s))
+                    self.assertEqual(list(t), list(s))
+                    self.assertEqual(t.isascii(), s.isascii())
+                    self.assertEqual(t[::-1], s[::-1])
+                    self.assertEqual(t.encode('utf-8', 'surrogatepass'),
+                                     s.encode('utf-8', 'surrogatepass'))
+                    if '\ud800' <= max(s, default='') <= '\udfff':
+                        self.assertRaises(UnicodeEncodeError, t.encode)
 
     def test_subclass_add(self):
         class S(str):

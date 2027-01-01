@@ -1233,16 +1233,20 @@
                     JUMP_TO_PREDICTED(BINARY_OP);
                 }
                 Py_UCS4 c = PyUnicode_READ_CHAR(str, index);
-                if (Py_ARRAY_LENGTH(_Py_SINGLETON(strings).ascii) <= c) {
-                    UPDATE_MISS_STATS(BINARY_OP);
-                    assert(_PyOpcode_Deopt[opcode] == (BINARY_OP));
-                    JUMP_TO_PREDICTED(BINARY_OP);
-                }
                 STAT_INC(BINARY_OP, hit);
-                PyObject *res_o = (PyObject*)&_Py_SINGLETON(strings).ascii[c];
+                PyObject *res_o;
+                if (c < Py_ARRAY_LENGTH(_Py_SINGLETON(strings).ascii)) {
+                    res_o = (PyObject*)&_Py_SINGLETON(strings).ascii[c];
+                }
+                else {
+                    res_o = PyUnicode_FromOrdinal(c);
+                    if (res_o == NULL) {
+                        JUMP_TO_LABEL(error);
+                    }
+                }
+                res = PyStackRef_FromPyObjectSteal(res_o);
                 s = str_st;
                 i = sub_st;
-                res = PyStackRef_FromPyObjectBorrow(res_o);
             }
             // _POP_TOP_INT
             {

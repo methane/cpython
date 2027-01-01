@@ -1,3 +1,10 @@
+import codecs
+import itertools
+import json
+import random
+import re
+import signal
+import struct
 import sys
 import textwrap
 import unittest
@@ -47,11 +54,2304 @@ SSTATE_INTERNED_IMMORTAL = 2
 SSTATE_INTERNED_IMMORTAL_STATIC = 3
 
 
-def assert_invalid_string(testcase, text):
-    # Check that a Unicode string contains invalid characters:
-    # not in range [U+0000; U+10ffff]
-    testcase.assertRaises(SystemError, list, text)
+def make_fsr(text):
+    # Exercise the legacy construction-buffer API, independently of constructors
+    # that now encode their fixed-width input into UTF-8 primary storage.
+    if not text:
+        return ''
+    value, copied = _testcapi.unicode_copycharacters(
+        text, 0, text, 0, len(text))
+    assert copied == len(text)
+    return value
 
+
+def utf8_view(value):
+    # The bytes of a _PyUnicodeUTF8View, and whether it borrows them from value.
+    info = _testcapi.unicode_view_info(_testcapi.unicode_utf8view(value))
+    return info[1], bool(info[-1])
+
+
+def check_nomemory(testcase, func, *args, count=12):
+    # When one of its first allocations fails, func(*args) must either raise
+    # MemoryError or return its usual result, and must keep working afterwards.
+    # Return the number of MemoryErrors.
+    expected = func(*args)
+    failures = 0
+    for fail_at in range(count):
+        try:
+            result = _testcapi.call_with_nomemory(fail_at, fail_at + 1,
+                                                  func, *args)
+        except MemoryError:
+            failures += 1
+        else:
+            testcase.assertEqual(result, expected)
+        testcase.assertEqual(func(*args), expected)
+    return failures
+
+
+class UnicodeRepresentationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.UCS1 = _testcapi._PyUnicode_FORMAT_UCS1
+        cls.UCS2 = _testcapi._PyUnicode_FORMAT_UCS2
+        cls.UCS4 = _testcapi._PyUnicode_FORMAT_UCS4
+        cls.UTF8 = _testcapi._PyUnicode_FORMAT_UTF8
+        cls.FSR = cls.UCS1 | cls.UCS2 | cls.UCS4
+        cls.ALL = cls.FSR | cls.UTF8
+
+    @staticmethod
+    def make_string(text):
+        return text.encode('utf-8', 'surrogatepass').decode('utf-8', 'surrogatepass')
+
+    def check_view(self, view, text, format, *, borrowed=True):
+        if format == self.UTF8:
+            data = text.encode('utf-8', 'surrogatepass')
+            itemsize, buffer_format = 1, 'B'
+        else:
+            itemsize, buffer_format = {
+                self.UCS1: (1, 'B'), self.UCS2: (2, '=H'), self.UCS4: (4, '=I'),
+            }[format]
+            data = b''.join(ord(ch).to_bytes(itemsize, sys.byteorder) for ch in text)
+        self.assertEqual(_testcapi.unicode_view_info(view),
+                         (format, data, itemsize, buffer_format, 1, 1, borrowed))
+
+    def test_export_utf8(self):
+        for text in ('', 'ascii', 'é', 'café', '日本語', 'a😀b',
+                     'x\0é', 'a\ud800\udcffb', '\ud800\udc00'):
+            for factory in (self.make_string, Str):
+                with self.subTest(text=ascii(text), factory=factory):
+                    value = factory(text)
+                    before = _testcapi.unicode_storage(value)
+                    view = _testcapi.unicode_export(value, self.ALL)
+                    self.check_view(view, text, self.UTF8)
+                    _testcapi.unicode_view_release(view)
+                    self.assertEqual(_testcapi.unicode_storage(value), before)
+                    if not before[3]:
+                        with self.assertRaises(BufferError):
+                            _testcapi.unicode_export(value, self.FSR)
+                        self.assertEqual(_testcapi.unicode_storage(value), before)
+
+    def test_export_ascii_as_ucs1(self):
+        for factory in (self.make_string, Str):
+            value = factory('a\0b')
+            view = _testcapi.unicode_export(value, self.FSR)
+            self.check_view(view, value, self.UCS1)
+            _testcapi.unicode_view_release(view)
+
+    def test_export_fsr_and_utf8_cache(self):
+        for ch, kind in ((0xe9, self.UCS1), (0x100, self.UCS2),
+                         (0xd800, self.UCS2), (0x10000, self.UCS4)):
+            for cache in ('hash', 'strict'):
+                if cache == 'strict' and ch == 0xd800:
+                    continue
+                with self.subTest(ch=ch, cache=cache):
+                    text = chr(ch) * 3
+                    value = _testcapi.unicode_new(3, ch)
+                    before = _testcapi.unicode_storage(value)
+                    self.assertEqual(before[4], 0)
+                    view = _testcapi.unicode_export(value, self.ALL)
+                    self.check_view(view, text, kind)
+                    _testcapi.unicode_view_release(view)
+                    with self.assertRaises(BufferError):
+                        _testcapi.unicode_export(value, self.UTF8)
+                    other = self.UCS4 if kind != self.UCS4 else self.UCS1
+                    with self.assertRaises(BufferError):
+                        _testcapi.unicode_export(value, other)
+                    self.assertEqual(_testcapi.unicode_storage(value), before)
+
+                    if cache == 'hash':
+                        hash(value)
+                    else:
+                        _testcapi.unicode_asutf8(value, 0)
+                    before = _testcapi.unicode_storage(value)
+                    view = _testcapi.unicode_export(value, self.ALL)
+                    self.check_view(view, text, self.UTF8)
+                    _testcapi.unicode_view_release(view)
+                    view = _testcapi.unicode_export(value, self.FSR)
+                    self.check_view(view, text, kind)
+                    _testcapi.unicode_view_release(view)
+                    self.assertEqual(_testcapi.unicode_storage(value), before)
+                    if ch == 0xd800:
+                        with self.assertRaises(UnicodeEncodeError):
+                            _testcapi.unicode_asutf8(value, 0)
+
+    def check_primary_utf8(self, value, text, *, compact=True):
+        encoded = text.encode('utf-8', 'surrogatepass')
+        surrogates = any(0xd800 <= ord(ch) <= 0xdfff for ch in text)
+        ascii_only = text.isascii()
+        before = (int(not ascii_only), int(compact), int(surrogates),
+                  int(ascii_only), len(encoded))
+        self.assertEqual(_testcapi.unicode_storage(value), before)
+        self.assertEqual(value, text)
+        for export in (lambda v: _testcapi.unicode_export(v, self.ALL),
+                       _testcapi.unicode_utf8view):
+            view = export(value)
+            self.check_view(view, text, self.UTF8)
+            _testcapi.unicode_view_release(view)
+        self.assertEqual(_testcapi.unicode_storage(value), before)
+
+    @support.nomemtest
+    def test_replace_ascii_no_match_without_encoding_replacement(self):
+        for text in ('日本', '\ud800\udcff'):
+            replacement = make_fsr(text)
+            before = _testcapi.unicode_storage(replacement)
+            self.assertEqual(before[0], 0)  # FSR-primary, UTF-8 still absent
+            self.assertEqual(before[4], 0)
+            for source, old in (('abc', 'x'), ('abc', '\0'),
+                                ('a\0b', 'x'), ('', 'x')):
+                replace = source.replace
+                for count in (-1, 0, 1, PY_SSIZE_T_MAX):
+                    with support.inject_memory_error_cm():
+                        result = replace(old, replacement, count)
+                    self.assertIs(result, source)
+                result = Str(source).replace(old, replacement)
+                self.assertIs(type(result), str)
+                self.assertEqual(result, source)
+            self.assertEqual(_testcapi.unicode_storage(replacement), before)
+            self.assertEqual('a\0b'.replace('\0', replacement), 'a' + text + 'b')
+            self.assertEqual('axa'.replace('a', replacement, 1), text + 'xa')
+
+    def test_fromkindanddata_primary_utf8(self):
+        for text, kind in (('café', self.UCS1), ('日', self.UCS2),
+                           ('日\0本', self.UCS2), ('😀', self.UCS4),
+                           ('a😀b', self.UCS4), ('\ud800', self.UCS2),
+                           ('a\ud800\udc00', self.UCS2), ('é' * 100, self.UCS1),
+                           ('\ud800x\udcff', self.UCS2), ('a\0é日😀', self.UCS4)):
+            for input_kind in (1, 2, 4):
+                if input_kind < kind:
+                    continue
+                with self.subTest(text=ascii(text), input_kind=input_kind):
+                    data = b''.join(
+                        ord(ch).to_bytes(input_kind, sys.byteorder) for ch in text)
+                    value = _testcapi.unicode_fromkindanddata(input_kind, data)
+                    # The constructor owns its copy of the fixed-width input.
+                    del data
+                    self.check_primary_utf8(value, text)
+
+    def test_fromwidechar_primary_utf8(self):
+        api = import_helper.import_module('_testlimitedcapi')
+        width = _testcapi.SIZEOF_WCHAR_T
+        encoding = f'utf-{width * 8}-' + ('le' if sys.byteorder == 'little' else 'be')
+        for text, kind in (('café', self.UCS1), ('日', self.UCS2),
+                           ('日\0本', self.UCS2), ('😀', self.UCS4),
+                           ('a😀b', self.UCS4), ('\ud800', self.UCS2),
+                           ('a\ud800x\udc00', self.UCS2)):
+            with self.subTest(text=ascii(text)):
+                value = api.unicode_fromwidechar(text.encode(encoding, 'surrogatepass'))
+                self.check_primary_utf8(value, text)
+        pair = '\ud800\udc00'
+        raw = b''.join(ord(ch).to_bytes(width, sys.byteorder) for ch in pair)
+        expected = '\U00010000' if width == 2 else pair
+        self.check_primary_utf8(api.unicode_fromwidechar(raw), expected)
+
+    def test_copy_and_subclass_encode_fsr(self):
+        for text, kind in (('café', self.UCS1), ('日\0本', self.UCS2),
+                           ('a😀b', self.UCS4), ('a\ud800\udc00', self.UCS2)):
+            for cached in (False, True):
+                with self.subTest(text=ascii(text), cached=cached):
+                    value = make_fsr(text)
+                    if cached:
+                        hash(value)
+                    before = _testcapi.unicode_storage(value)
+                    copy, = value.__getnewargs__()
+                    self.check_primary_utf8(copy, text)
+                    subclass = Str(value)
+                    self.check_primary_utf8(subclass, text, compact=False)
+                    copy, = subclass.__getnewargs__()
+                    self.check_primary_utf8(copy, text)
+                    self.assertEqual(hash(subclass), hash(text))
+                    self.assertEqual(_testcapi.unicode_storage(value), before)
+
+    def test_cjk_encoders_keep_storage(self):
+        # The CJK encoders index the characters without creating the FSR.
+        text = '日本\u304b\u309a語é😀' * 3
+        for encoding in ('shift_jis_2004', 'euc_jp', 'iso2022_jp_2004',
+                         'gb18030', 'big5hkscs', 'cp949', 'hz', 'johab'):
+            for errors in 'strict', 'replace', 'xmlcharrefreplace':
+                with self.subTest(encoding=encoding, errors=errors):
+                    value = self.make_string(text)
+                    before = _testcapi.unicode_storage(value)
+                    try:
+                        value.encode(encoding, errors)
+                    except UnicodeEncodeError:
+                        self.assertEqual(errors, 'strict')
+                    self.assertEqual(_testcapi.unicode_storage(value), before)
+
+    def test_slices_finalize_as_utf8(self):
+        for text in ('caféé', '日本語文字列', 'a😀b😀c',
+                     'a\ud800\udc00\0z'):
+            for factory in (self.make_string, make_fsr, Str):
+                for cached in (False, True):
+                    value = factory(text)
+                    if cached:
+                        _testcapi.unicode_materialize_fsr(value)
+                    for indices in (slice(1, -1), slice(None, None, 2),
+                                    slice(None, None, -1)):
+                        with self.subTest(text=ascii(text), factory=factory,
+                                          cached=cached, indices=indices):
+                            result = value[indices]
+                            self.check_primary_utf8(result, text[indices])
+            value = make_fsr(' ' + text + ' ')
+            self.check_primary_utf8(value.strip(), text)
+
+    @support.nomemtest
+    def test_slice_completion_allocation_failure(self):
+        # Fail the result allocation or completion, not legacy DATA().
+        value = make_fsr('日é😀\udcff' * 4)
+        indices = slice(None, None, 2)
+        expected = value[indices]
+        before = _testcapi.unicode_storage(value)
+        failures = successes = 0
+        for fail_at in range(6):
+            try:
+                with support.inject_memory_error_cm(fail_at):
+                    result = value[indices]
+            except MemoryError:
+                failures += 1
+            else:
+                successes += 1
+                self.check_primary_utf8(result, expected)
+            self.assertEqual(_testcapi.unicode_storage(value), before)
+        self.assertGreater(failures, 0)
+        self.assertGreater(successes, 0)
+
+    def test_constructed_utf8_needs_no_encoding_cache(self):
+        for text, kind in (('café', self.UCS1), ('日\0本', self.UCS2),
+                           ('a😀b', self.UCS4), ('a\ud800\udc00', self.UCS2)):
+            for cache in ('hash', 'strict'):
+                with self.subTest(text=ascii(text), cache=cache):
+                    raw = b''.join(ord(ch).to_bytes(kind, sys.byteorder) for ch in text)
+                    value = _testcapi.unicode_fromkindanddata(kind, raw)
+                    before = value.__sizeof__()
+                    encoded = text.encode('utf-8', 'surrogatepass')
+                    if cache == 'hash':
+                        self.assertEqual(hash(value), hash(text))
+                    elif '\ud800' in text:
+                        with self.assertRaises(UnicodeEncodeError):
+                            _testcapi.unicode_asutf8(value, 0)
+                        self.check_primary_utf8(value, text)
+                        continue
+                    else:
+                        self.assertEqual(_testcapi.unicode_asutf8(value, len(encoded) + 1),
+                                         encoded + b'\0')
+                    self.assertEqual(value.__sizeof__(), before)
+                    view = _testcapi.unicode_export(value, self.ALL)
+                    self.check_view(view, text, self.UTF8)
+                    _testcapi.unicode_view_release(view)
+
+    @support.nomemtest
+    def test_fsr_construction_allocation_failure(self):
+        text = 'a日😀\udcff'
+        raw = b''.join(ord(ch).to_bytes(4, sys.byteorder) for ch in text)
+        encoding = f'utf-{SIZEOF_WCHAR_T * 8}-{sys.byteorder[0]}e'
+        wide = text.encode(encoding, 'surrogatepass')
+        source = make_fsr(text)
+        before = _testcapi.unicode_storage(source)
+
+        def construct(factory, *args):
+            result = factory(*args)
+            return result, _testcapi.unicode_storage(result)
+
+        for factory, *args in ((_testcapi.unicode_fromkindanddata, 4, raw),
+                               (_testlimitedcapi.unicode_fromwidechar, wide),
+                               (Str, source)):
+            with self.subTest(factory=factory):
+                self.check_primary_utf8(factory(*args), text, compact=factory != Str)
+                failures = check_nomemory(self, construct, factory, *args)
+                self.assertGreater(failures, 0)
+                self.assertEqual(source, text)
+                self.assertEqual(_testcapi.unicode_storage(source), before)
+
+    def test_fsr_cache_is_reused(self):
+        for text, kind in (('café', self.UCS1), ('日\0本', self.UCS2),
+                           ('a😀b', self.UCS4), ('a\ud800\udc00', self.UCS2)):
+            for factory in (self.make_string, Str):
+                value = factory(text)
+                self.assertEqual(_testcapi.unicode_storage(value)[3], 0)
+                _testcapi.unicode_materialize_fsr(value)
+                self.assertEqual(_testcapi.unicode_storage(value)[3], 1)
+                before = value.__sizeof__()
+                _testcapi.unicode_materialize_fsr(value)
+                self.assertEqual(value.__sizeof__(), before)
+                # Materializing an FSR never changes the UTF-8 preference.
+                view = _testcapi.unicode_export(value, self.ALL)
+                self.check_view(view, text, self.UTF8)
+                _testcapi.unicode_view_release(view)
+                view = _testcapi.unicode_export(value, self.FSR)
+                self.check_view(view, text, kind)
+                _testcapi.unicode_view_release(view)
+
+    def test_utf8view_temporary(self):
+        for ch in (0xe9, 0x100, 0xd800, 0x10000):
+            value = _testcapi.unicode_new(3, ch)
+            before = _testcapi.unicode_storage(value)
+            view = _testcapi.unicode_utf8view(value)
+            self.check_view(view, chr(ch) * 3, self.UTF8, borrowed=False)
+            self.assertEqual(_testcapi.unicode_storage(value), before)
+            del value
+            self.check_view(view, chr(ch) * 3, self.UTF8, borrowed=False)
+            _testcapi.unicode_view_release(view)
+
+    def test_view_lifetime(self):
+        import weakref
+        for acquire in (lambda s: _testcapi.unicode_export(s, self.ALL),
+                        _testcapi.unicode_utf8view):
+            for explicit_release in (False, True):
+                value = Str('a日\0\udcff')
+                ref = weakref.ref(value)
+                view = acquire(value)
+                before = _testcapi.unicode_view_info(view)
+                del value
+                support.gc_collect()
+                self.assertIsNotNone(ref())
+                self.assertEqual(_testcapi.unicode_view_info(view), before)
+                if explicit_release:
+                    _testcapi.unicode_view_release(view)
+                    _testcapi.unicode_view_release(view)
+                    with self.assertRaises(ValueError):
+                        _testcapi.unicode_view_info(view)
+                else:
+                    del view
+                support.gc_collect()
+                self.assertIsNone(ref())
+
+    def test_invalid_arguments(self):
+        for value in (None, b'abc', 42, []):
+            with self.assertRaises(TypeError):
+                _testcapi.unicode_export(value, self.ALL)
+            with self.assertRaises(TypeError):
+                _testcapi.unicode_utf8view(value)
+        value = self.make_string('日本')
+        before = _testcapi.unicode_storage(value)
+        for formats in (0, 0x10, self.UCS1, self.UCS4):
+            with self.assertRaises(BufferError):
+                _testcapi.unicode_export(value, formats)
+        self.assertEqual(_testcapi.unicode_storage(value), before)
+
+    @support.nomemtest
+    def test_allocation_failure_and_noalloc_export(self):
+        for ch in (0xe9, 0x100, 0xd800, 0x10000):
+            text = chr(ch) * 3
+            value = _testcapi.unicode_new(3, ch)
+            before = _testcapi.unicode_storage(value)
+            with self.assertRaises(MemoryError):
+                _testcapi.call_with_nomemory(
+                    0, 1, _testcapi.unicode_utf8view, value)
+            self.assertEqual(_testcapi.unicode_storage(value), before)
+            self.assertEqual(value, text)
+            _testcapi.unicode_view_release(_testcapi.unicode_utf8view(value))
+            for value in (self.make_string(text), _testcapi.unicode_new(3, ch)):
+                for cached in (False, True):
+                    if cached:
+                        hash(value)
+                        _testcapi.unicode_materialize_fsr(value)
+                    before = _testcapi.unicode_storage(value)
+                    _testcapi.call_with_nomemory(
+                        0, 0, _testcapi.unicode_export_noalloc, value)
+                    self.assertEqual(_testcapi.unicode_storage(value), before)
+
+    @threading_helper.requires_working_threading()
+    def test_concurrent_views_and_cache_publication(self):
+        utf8 = self.make_string('a日\0😀\udcff' * 20)
+        fsr = _testcapi.unicode_new(100, 0xd800)
+        values = ((utf8, 'a日\0😀\udcff' * 20, self.UCS4),
+                  (fsr, '\ud800' * 100, self.UCS2))
+
+        def read():
+            for _ in range(20):
+                for value, text, kind in values:
+                    view = _testcapi.unicode_export(value, self.ALL)
+                    format = _testcapi.unicode_view_info(view)[0]
+                    self.assertIn(format, (self.UTF8, kind))
+                    self.check_view(view, text, format)
+                    _testcapi.unicode_view_release(view)
+                    _testcapi.unicode_materialize_fsr(value)
+                    view = _testcapi.unicode_export(value, self.FSR)
+                    self.check_view(view, text, kind)
+                    _testcapi.unicode_view_release(view)
+                    hash(value)
+                    view = _testcapi.unicode_utf8view(value)
+                    self.check_view(view, text, self.UTF8)
+                    _testcapi.unicode_view_release(view)
+
+        threading_helper.run_concurrently(read, nthreads=8)
+
+
+class UTF8StorageTests(unittest.TestCase):
+    def make_string(self, text):
+        return text.encode('utf-8', 'surrogatepass').decode('utf-8', 'surrogatepass')
+
+    make_fsr = staticmethod(make_fsr)
+
+    def check(self, func, text, expected=...):
+        # The result of func(text) does not depend on the representation of the
+        # string, and func() does not generate the FSR of a UTF-8 string.
+        # Without expected, compare with the result for an FSR-primary string.
+        def call(value):
+            try:
+                return func(value)
+            except ValueError as exc:
+                return type(exc), str(exc)
+
+        if expected is ...:
+            expected = call(make_fsr(text))
+        for factory in (self.make_string, Str):
+            for cached in (False, True):
+                with self.subTest(func=func, text=ascii(text[:100]),
+                                  factory=factory, cached=cached):
+                    value = factory(text)
+                    if cached:
+                        _testcapi.unicode_materialize_fsr(value)
+                    before = _testcapi.unicode_storage(value)
+                    self.assertEqual(call(value), expected)
+                    self.assertEqual(_testcapi.unicode_storage(value), before)
+
+    def test_fsr_fastpath_results(self):
+        text = '\u2000\t日é\0😀\udcff日\u2000'
+        for factory in (self.make_string, self.make_fsr, Str):
+            value = factory(text)
+            for sep in (None, '', '\u2000', '\u2000日', 'é😀\udcff'):
+                for method in ('strip', 'lstrip', 'rstrip'):
+                    with self.subTest(factory=factory, sep=sep, method=method):
+                        result = getattr(value, method)(sep)
+                        self.assertEqual(result, getattr(text, method)(sep))
+                        self.assertIs(type(result), str)
+            for method in ('split', 'rsplit'):
+                self.assertEqual(getattr(value, method)('日', 0), [text])
+                self.assertIs(type(getattr(value, method)('日', 0)[0]), str)
+                with self.assertRaises(ValueError):
+                    getattr(value, method)('', 0)
+            self.assertEqual(value.expandtabs(3), text.expandtabs(3))
+            for needle in ('日', 'é', '\0', '😀', '\udcff', 'missing'):
+                self.assertEqual(needle in value, needle in text)
+                self.assertEqual(value.count(needle), text.count(needle))
+        subclass = Str('a')
+        for sep in ('abc', '日'):
+            for method in ('split', 'rsplit'):
+                self.assertIs(getattr(subclass, method)(sep, 0)[0], subclass)
+        unchanged = self.make_fsr('日本' * 32)
+        self.assertIs(unchanged.strip(), unchanged)
+        self.assertIs(unchanged.expandtabs(), unchanged)
+        self.assertIs(unchanged.split('日', 0)[0], unchanged)
+        for result in ('{}'.format(unchanged), unchanged.format()):
+            self.assertEqual(result, unchanged)
+            self.assertEqual(_testcapi.unicode_storage(result)[:4], (1, 1, 0, 0))
+        self.assertEqual(_testcapi.unicode_storage(unchanged)[-1], 0)
+
+    def test_tailmatch_storage_combinations(self):
+        texts = ('a\0b', 'é日😀\udcff', '日日本', '本日日', '')
+        for text in texts:
+            for needle in texts + (text[:1], text[-1:]):
+                for factory in (self.make_string, self.make_fsr):
+                    for subfactory in (self.make_string, self.make_fsr):
+                        for cached in (False, True):
+                            value, sub = factory(text), subfactory(needle)
+                            if cached:
+                                _testcapi.unicode_materialize_fsr(value)
+                                _testcapi.unicode_materialize_fsr(sub)
+                            for start, end in ((0, 100), (1, 3), (-2, -1),
+                                               (5, 2), (-100, 100)):
+                                for method in ('startswith', 'endswith'):
+                                    with self.subTest(text=text, needle=needle,
+                                                      cached=cached, start=start,
+                                                      end=end, method=method):
+                                        self.assertEqual(
+                                            getattr(value, method)(sub, start, end),
+                                            getattr(text, method)(needle, start, end))
+
+    def test_utf8_append_resize(self):
+        for initial in ('éé', '日日', '😀😀', '\udcff日'):
+            for suffix in ('a', 'é', '日', '😀', '\ud800', '\0'):
+                for cache in ('none', 'fsr', 'utf8', 'hash', 'shared'):
+                    value = self.make_string(initial)
+                    saved = []
+                    for i in range(16):
+                        if cache == 'fsr':
+                            _testcapi.unicode_materialize_fsr(value)
+                        elif cache == 'utf8' and not any(
+                                0xd800 <= ord(ch) <= 0xdfff for ch in value):
+                            _testcapi.unicode_asutf8(value, 0)
+                        elif cache == 'hash':
+                            hash(value)
+                        elif cache == 'shared':
+                            saved.append(value)
+                        value += suffix
+                    expected = initial + suffix * 16
+                    with self.subTest(initial=initial, suffix=suffix, cache=cache):
+                        self.assertEqual(value, expected)
+                        self.assertEqual(len(value), len(expected))
+                        self.assertEqual(value.encode('utf-8', 'surrogatepass'),
+                                         expected.encode('utf-8', 'surrogatepass'))
+                        _testcapi.unicode_materialize_fsr(value)
+                        self.assertEqual(list(value), list(expected))
+                        for i, old in enumerate(saved):
+                            self.assertEqual(old, initial + suffix * i)
+        value = self.make_string('日😀')
+        value += value
+        self.assertEqual(value, '日😀日😀')
+
+    def test_utf8_append_fsr_operand(self):
+        for text in ('a', 'é', '日', '😀', '\udcff'):
+            for cache in (False, True):
+                suffix = self.make_fsr(text * 3)
+                if cache:
+                    hash(suffix)
+                value = self.make_string('日本')
+                for i in range(64):
+                    value += suffix
+                self.assertEqual(value, '日本' + text * (3 * 64))
+                self.assertEqual(value.encode('utf-8', 'surrogatepass'),
+                                 ('日本' + text * (3 * 64)).encode('utf-8', 'surrogatepass'))
+                _testcapi.unicode_materialize_fsr(value)
+
+    @support.nomemtest
+    def test_utf8_append_allocation_failure(self):
+        assert_python_ok('-c', textwrap.dedent(r"""
+            import sys, _testcapi as api
+            remove = api.remove_mem_hooks
+            utf8_suffix = '😀\udcff' * 100
+            from test.test_capi.test_unicode import make_fsr
+            fsr_suffix = make_fsr(utf8_suffix)
+            def append(fail_at, cache):
+                value = b'\xe6\x97\xa5\xe6\x9c\xac'.decode()
+                if cache:
+                    api.unicode_materialize_fsr(value)
+                    api.unicode_asutf8(value, 0)
+                try:
+                    if fail_at >= 0:
+                        api.set_nomemory(fail_at, fail_at + 1)
+                    value += suffix
+                finally:
+                    remove()
+                assert value == '日本' + suffix
+                assert value.encode('utf-8', 'surrogatepass') == (
+                    '日本' + suffix).encode('utf-8', 'surrogatepass')
+                api.unicode_materialize_fsr(value)
+            for suffix in (utf8_suffix, fsr_suffix):
+                for _ in range(20):
+                    append(-1, True)
+                failures = 0
+                for cache in (False, True):
+                    for fail_at in range(8):
+                        try:
+                            append(fail_at, cache)
+                        except MemoryError:
+                            failures += 1
+                assert failures
+        """))
+
+    def test_join_and_repr_storage(self):
+        texts = ('', 'ascii', 'é', '日本', '😀', '\ud800\0\udfff',
+                 '\'"\\\t\r\n\x7f\xa0\u2000')
+        for cached in (False, True):
+            for text in texts:
+                fsr = self.make_fsr(text)
+                if cached:
+                    hash(fsr)
+                self.assertEqual(repr(fsr), repr(text))
+                self.assertEqual(eval(repr(fsr)), text)
+                for sep in ('', ':', '日', '\udcff'):
+                    for separator in (self.make_string(sep), self.make_fsr(sep)):
+                        parts = [fsr, self.make_string(text), Str(text)] * 3
+                        result = separator.join(parts)
+                        self.assertEqual(result, sep.join([text] * 9))
+                        self.assertIs(type(result), str)
+                        self.assertEqual(len(result), len(text) * 9 + len(sep) * 8)
+                        self.assertEqual(result.encode('utf-8', 'surrogatepass'),
+                                         sep.join([text] * 9).encode('utf-8', 'surrogatepass'))
+
+    def test_join_cached_overestimated_fsr(self):
+        for text in ('a', 'é', '日', '😀', '\udcff'):
+            value, _ = _testcapi.unicode_writechar('😀', 0, ord(text))
+            hash(value)
+            for result, expected in ((''.join([value, value]), text * 2),
+                                     (value.join(['x'] * 4), text.join(['x'] * 4))):
+                self.assertEqual(result, expected)
+                self.assertEqual(result.isascii(), expected.isascii())
+                self.assertEqual(result.encode('utf-8', 'surrogatepass'),
+                                 expected.encode('utf-8', 'surrogatepass'))
+                if text == '\udcff':
+                    self.assertRaises(UnicodeEncodeError, result.encode)
+
+    @support.nomemtest
+    def test_fsr_fastpaths_without_allocation(self):
+        s = make_fsr('日本' * 32)
+        p = make_fsr('本日' * 32)
+        utf8 = self.make_string('日本' * 32)
+        for func, args, expected in (
+            (s.strip, (), s), (s.expandtabs, (), s),
+            (utf8.startswith, (p,), False), (s.endswith, (p,), False),
+        ):
+            with self.subTest(func=func):
+                self.assertEqual(_testcapi.call_with_nomemory(0, 0, func, *args),
+                                 expected)
+        self.assertEqual(_testcapi.unicode_storage(s)[-1], 0)
+
+    def test_legacy_fsr_allocation_failure_aborts(self):
+        calls = ('api.unicode_materialize_fsr(value)',
+                 'api.unicode_materialize_fsr_function(value)',
+                 'api.unicode_materialize_fsr_typed(value)')
+        for text in ('café', '日é', '😀日', '\udcff日'):
+            for subclass in (False, True):
+                for call in calls:
+                    with self.subTest(text=ascii(text), subclass=subclass, call=call):
+                        code = textwrap.dedent(f"""
+                            import _testcapi as api
+                            from test.support import SuppressCrashReport
+                            SuppressCrashReport().__enter__()
+                            class Str(str):
+                                pass
+                            value = {text!a}.encode('utf-8', 'surrogatepass').decode(
+                                'utf-8', 'surrogatepass')
+                            if {subclass}:
+                                value = Str(value)
+                            assert api.unicode_storage(value)[3] == 0
+                            api.set_nomemory(0, 1)
+                            {call}
+                        """)
+                        proc = assert_python_failure('-c', code)
+                        self.assertIn(b'Fatal Python error:', proc.err)
+                        self.assertIn(b'cannot allocate Unicode fixed-width representation',
+                                      proc.err)
+                        if sys.platform != 'win32':
+                            self.assertEqual(proc.rc, -signal.SIGABRT)
+
+    @support.nomemtest
+    def test_legacy_fsr_existing_storage_noalloc(self):
+        for text in ('ascii', 'café', '日é', '😀日', '\udcff日'):
+            for factory in (self.make_string, Str):
+                for value in (make_fsr(text), factory(text), factory(make_fsr(text))):
+                    _testcapi.unicode_materialize_fsr(value)
+                    before = _testcapi.unicode_storage(value)
+                    for get_data in (_testcapi.unicode_materialize_fsr,
+                                     _testcapi.unicode_materialize_fsr_function,
+                                     _testcapi.unicode_materialize_fsr_typed):
+                        _testcapi.call_with_nomemory(0, 0, get_data, value)
+                        self.assertEqual(_testcapi.unicode_storage(value), before)
+                        self.assertEqual(value, text)
+
+    def test_readchar_edges_preserve_storage(self):
+        readchar = _testlimitedcapi.unicode_readchar
+        texts = ('', '\0', 'a', 'é', '日', '😀', '\ud800', '\udcff',
+                 'ascii', '\0é\0', 'éxè', '日本語', '😀x🦄',
+                 '\ud800x\udcff', 'aé日😀\ud800\0', '日本語😀' * 1024)
+        for text in texts:
+            expected = [ord(ch) for ch in text]
+            for factory in (self.make_string, self.make_fsr):
+                for cls in (str, Str):
+                    for cached in (False, True):
+                        with self.subTest(text=ascii(text), factory=factory,
+                                          cls=cls, cached=cached):
+                            value = cls(factory(text))
+                            if cached:
+                                _testcapi.unicode_materialize_fsr(value)
+                            before = _testcapi.unicode_storage(value)
+                            if (factory == self.make_string and not cached
+                                    and any(ch > 127 for ch in expected)
+                                    and not (len(expected) == 1
+                                             and expected[0] < 256)):
+                                self.assertEqual(before[0], 1)
+                                self.assertEqual(before[3], 0)
+                            for index in (0, len(expected) - 1):
+                                if expected:
+                                    self.assertEqual(readchar(value, index),
+                                                     expected[index])
+                                else:
+                                    self.assertRaises(IndexError, readchar,
+                                                      value, index)
+                                self.assertEqual(_testcapi.unicode_storage(value),
+                                                 before)
+                            for index in (-1, len(expected), len(expected) + 1,
+                                          PY_SSIZE_T_MIN, PY_SSIZE_T_MAX):
+                                self.assertRaises(IndexError, readchar,
+                                                  value, index)
+                                self.assertEqual(_testcapi.unicode_storage(value),
+                                                 before)
+                            if len(expected) > 2:
+                                self.assertEqual(readchar(value, 1), expected[1])
+                                self.assertEqual(
+                                    _testcapi.unicode_storage(value), before)
+        for value in (b'abc', [], 42):
+            self.assertRaises(TypeError, readchar, value, 0)
+
+    def test_readchar_macro(self):
+        # PyUnicode_READ_CHAR() does not create the FSR of a UTF-8 string.
+        readchar = _testcapi.unicode_read_char
+        for text in ('ascii', 'éxè', 'aé日😀\ud800\0', '日本語😀' * 1024):
+            for factory in (self.make_string, self.make_fsr):
+                with self.subTest(text=ascii(text), factory=factory):
+                    value = factory(text)
+                    self.assertEqual(
+                        [readchar(value, i) for i in range(len(text))],
+                        [ord(ch) for ch in text])
+                    self.assertEqual(
+                        _testcapi.unicode_cache_state(value) & 1, 0)
+
+    @support.nomemtest
+    def test_readchar_index_allocation_failure(self):
+        # An interior read of a long string builds the position index.
+        # If that allocation fails the string is scanned instead.
+        readchar = _testlimitedcapi.unicode_readchar
+        for text in ('日😀é' * 100, 'é\udcff日' * 100):
+            index = len(text) // 2
+            value = self.make_string(text)
+            self.assertEqual(_testcapi.unicode_cache_state(value), 0)
+            ch = _testcapi.call_with_nomemory(0, 1, readchar, value, index)
+            self.assertEqual(ch, ord(text[index]))
+            self.assertEqual(_testcapi.unicode_cache_state(value), 0)
+            self.assertEqual(readchar(value, index), ord(text[index]))
+            self.assertEqual(_testcapi.unicode_cache_state(value), 2)
+
+    def test_write_apis_abort_on_utf8_storage(self):
+        for mode, cached in ((0, False), (1, False), (1, True),
+                             (2, False), (2, True), (3, False), (3, True)):
+            with self.subTest(mode=mode, cached=cached):
+                code = textwrap.dedent(f"""
+                    import _testcapi
+                    from test.support import SuppressCrashReport
+                    SuppressCrashReport().__enter__()
+                    value = '日é'.encode().decode()
+                    if {cached}:
+                        _testcapi.unicode_materialize_fsr(value)
+                    _testcapi.unicode_write_inplace(value, {mode})
+                """)
+                proc = assert_python_failure('-c', code)
+                self.assertNotIn(b'Traceback', proc.err)
+                if sys.platform != 'win32':
+                    self.assertEqual(proc.rc, -signal.SIGABRT)
+
+    def test_subclass_primary_utf8(self):
+        for text in ('', 'ascii\0text', 'éÿ', '日é', '😀日',
+                     'x\ud800\udcff\0'):
+            for cached in (False, True):
+                source = self.make_string(text)
+                if cached:
+                    _testcapi.unicode_materialize_fsr(source)
+                before = _testcapi.unicode_storage(source)
+                value = Str(source)
+                self.assertEqual(_testcapi.unicode_storage(source), before)
+                encoded = text.encode('utf-8', 'surrogatepass')
+                surrogate = any(0xd800 <= ord(c) <= 0xdfff for c in text)
+                state = (int(not text.isascii()), 0, int(surrogate),
+                         int(text.isascii()), len(encoded))
+                self.assertEqual(_testcapi.unicode_storage(value), state)
+                self.assertEqual(value, text)
+                self.assertEqual(hash(value), hash(text))
+                self.assertEqual(list(value), list(text))
+                self.assertEqual(value.encode('utf-8', 'surrogatepass'), encoded)
+                if surrogate:
+                    with self.assertRaises(UnicodeEncodeError):
+                        _testcapi.unicode_asutf8(value, 0)
+                else:
+                    self.assertEqual(_testcapi.unicode_asutf8(value, len(encoded) + 1),
+                                     encoded + b'\0')
+                self.assertEqual(_testcapi.unicode_storage(value), state)
+                size = value.__sizeof__()
+                _testcapi.unicode_materialize_fsr(value)
+                self.assertEqual(_testcapi.unicode_storage(value)[3], 1)
+                kind = 1 if max(map(ord, text), default=0) < 256 else (
+                    2 if max(map(ord, text)) < 65536 else 4)
+                extra = 0 if text.isascii() else (len(text) + 1) * kind
+                self.assertEqual(value.__sizeof__(), size + extra)
+                self.assertEqual(value, text)
+                self.assertEqual(value.encode('utf-8', 'surrogatepass'), encoded)
+
+    def test_subclass_from_overestimated_fsr(self):
+        for text in ('a', 'é', '日', '\udcff'):
+            source, _ = _testcapi.unicode_writechar('😀', 0, ord(text))
+            value = Str(source)
+            self.assertEqual(value, text)
+            self.assertEqual(value.isascii(), text.isascii())
+            self.assertIn(value, text)
+            self.assertEqual(hash(value), hash(text))
+            self.assertEqual(_testcapi.unicode_storage(value)[2], text == '\udcff')
+
+    def test_widechar_cursor_conversion(self):
+        width = SIZEOF_WCHAR_T
+        encoding = 'utf-16-le' if width == 2 else 'utf-32-le'
+        for text in ('é日😀', 'a\0b', '\ud800x\udcff', 'éÿ'):
+            encoded = text.encode(encoding, 'surrogatepass')
+            units = len(encoded) // width
+            self.check(lambda s: _testlimitedcapi.unicode_aswidechar_null(s, 0),
+                       text, units + 1)
+            for capacity in range(units + 2):
+                expected = encoded[:capacity * width]
+                if capacity > units:
+                    expected += bytes(width)
+                self.check(lambda s: _testlimitedcapi.unicode_aswidechar(s, capacity),
+                           text, (expected.decode(encoding, 'surrogatepass'),
+                                  min(capacity, units)))
+
+    def test_newline_decoder_without_fsr(self):
+        import _io
+
+        text = 'é\r\n日\r😀\n\ud800\udcff\0\r'
+        for translate in (False, True):
+            expected = text.replace('\r\n', '\n').replace('\r', '\n') if translate else text
+            for factory in (self.make_string, Str):
+                for split in range(len(text) + 1):
+                    decoder = _io.IncrementalNewlineDecoder(None, translate)
+                    chunks = [factory(text[:split]), factory(text[split:])]
+                    before = [_testcapi.unicode_storage(s) for s in chunks]
+                    result = decoder.decode(chunks[0], False)
+                    result += decoder.decode(chunks[1], True)
+                    self.assertEqual(result, expected)
+                    self.assertEqual(decoder.newlines, ('\r', '\n', '\r\n'))
+                    self.assertEqual(
+                        [_testcapi.unicode_storage(s) for s in chunks], before)
+
+    def test_charmap_replacement_without_fsr(self):
+        mapping = {ord('é'): 1, ord('😀'): 2, ord('\udcff'): 3}
+        def encode(replacement, mapping):
+            codecs.register_error('test_replacement',
+                                  lambda exc: (replacement, exc.end))
+            return codecs.charmap_encode('日', 'test_replacement', mapping)
+        self.check(lambda s: encode(s, mapping), 'é😀\udcff', (b'\x01\x02\x03', 1))
+        self.check(lambda s: self.assertRaises(UnicodeEncodeError, encode, s, {}),
+                   'é😀\udcff', None)
+
+    def test_copy_utf8_storage(self):
+        for text in ('é日😀', 'a\0b', 'x\ud800\udcff'):
+            for factory in (self.make_string, Str):
+                for cached in (False, True):
+                    value = factory(text)
+                    if cached:
+                        _testcapi.unicode_materialize_fsr(value)
+                    before = _testcapi.unicode_storage(value)
+                    copy, = value.__getnewargs__()
+                    self.assertEqual(copy, value)
+                    self.assertIs(type(copy), str)
+                    self.assertIsNot(copy, value)
+                    self.assertEqual(_testcapi.unicode_storage(value), before)
+                    if not copy.isascii():
+                        self.assertEqual(_testcapi.unicode_storage(copy)[0], 1)
+                        self.assertEqual(_testcapi.unicode_storage(copy)[3], 0)
+
+    def test_translate_without_fsr(self):
+        translate = _testlimitedcapi.unicode_translate
+        mapping = {ord('é'): 'é日', ord('日'): None, ord('😀'): None,
+                   ord('x'): 0x1f600, ord('y'): ''}
+        for text in ('é日😀xy', 'a日z', '\ud800日\udcff', 'xy日'):
+            for errors in ('strict', 'ignore', 'replace', 'backslashreplace'):
+                self.check(lambda s: translate(s, mapping, errors), text)
+
+    def test_unicode_error_display_without_fsr(self):
+        for char, escaped in (('é', r'\xe9'), ('日', r'\u65e5'),
+                              ('😀', r'\U0001f600'), ('\udcff', r'\udcff')):
+            text = 'ab' + char + 'z'
+            self.check(lambda s: str(UnicodeEncodeError('ascii', s, 2, 3, 'reason')),
+                       text, f"'ascii' codec can't encode character '{escaped}' "
+                             "in position 2: reason")
+            self.check(lambda s: str(UnicodeTranslateError(s, 2, 3, 'reason')),
+                       text, f"can't translate character '{escaped}' "
+                             "in position 2: reason")
+
+    def test_encode_without_fsr(self):
+        table = ''.join(map(chr, range(256)))
+        encoders = [
+            lambda s, errors, encoding=encoding: s.encode(encoding, errors)
+            for encoding in ('utf-8', 'utf-7', 'utf-16', 'utf-16-le', 'utf-16-be',
+                             'utf-32', 'utf-32-le', 'utf-32-be', 'ascii', 'latin1',
+                             'unicode_escape', 'raw_unicode_escape')]
+        encoders += [
+            lambda s, errors, mapping=mapping: codecs.charmap_encode(s, errors, mapping)
+            for mapping in (None, codecs.charmap_build(table),
+                            dict(zip(map(ord, table), range(256))))]
+        for encoding in ('ASCII', 'ISO-8859-1', 'UTF-16LE'):
+            try:
+                codecs.iconv_encode(encoding, '')
+            except (AttributeError, LookupError):
+                continue
+            encoders.append(lambda s, errors, encoding=encoding:
+                            codecs.iconv_encode(encoding, s, errors))
+        for text in ('café', 'éÿ', 'é日😀', 'a日😀b日', 'é\ud800\udcffz', '\0日',
+                     '\udc80\udcff\ud800', 'a\udc80\udcffz', '\ud800' * 100,
+                     '日' * 100, '😀\ud800日\udcff'):
+            for encode in encoders:
+                for errors in ('strict', 'replace', 'ignore', 'surrogatepass',
+                               'surrogateescape', 'backslashreplace',
+                               'xmlcharrefreplace'):
+                    self.check(lambda s: encode(s, errors), text)
+        self.check(lambda s: _testcapi.unicode_asutf8(s, 0), 'é\ud800\udcff')
+
+    def check_rewind(self, func, text, replacement, expected, positions):
+        # The error handler moves the position back once, and may create the FSR.
+        for materialize in (False, True):
+            value = self.make_string(text)
+            calls = []
+            def handler(exc):
+                calls.append((exc.start, exc.end))
+                if materialize:
+                    _testcapi.unicode_materialize_fsr(value)
+                return replacement, 0 if len(calls) == 1 else exc.end
+            codecs.register_error('test_rewind', handler)
+            with self.subTest(func=func, text=ascii(text), materialize=materialize):
+                self.assertEqual(func(value), expected)
+                self.assertEqual(calls, positions)
+                self.assertEqual(_testcapi.unicode_storage(value)[3], materialize)
+
+    def test_error_handler_rewind(self):
+        self.check_rewind(lambda s: _testlimitedcapi.unicode_translate(
+                              s, {ord('日'): None, ord('😀'): None}, 'test_rewind'),
+                          'é日😀z', '<>', 'é<>é<>z', [(1, 3), (1, 3)])
+        self.check_rewind(lambda s: s.encode('latin1', 'test_rewind'),
+                          'a日b', self.make_string('éÿ'), b'a\xe9\xffa\xe9\xffb',
+                          [(1, 2), (1, 2)])
+        for replacement in ('x', b'x'):
+            self.check_rewind(lambda s: s.encode('utf-8', 'test_rewind'),
+                              'é\ud800\udcff😀z', replacement, 'éxéx😀z'.encode(),
+                              [(1, 3), (1, 3)])
+        order = f'-{sys.byteorder[0]}e'
+        for encoding in ('utf-16', 'utf-16-le', 'utf-16-be',
+                         'utf-32', 'utf-32-le', 'utf-32-be'):
+            raw_encoding = encoding if len(encoding) > 6 else encoding + order
+            for replacement in ('x', 'x'.encode(raw_encoding)):
+                self.check_rewind(lambda s: s.encode(encoding, 'test_rewind'),
+                                  '日\ud800😀\udcff', replacement,
+                                  '日x日x😀x'.encode(encoding),
+                                  [(1, 2), (1, 2), (3, 4)])
+        table = ''.join(map(chr, range(256)))
+        for mapping in (codecs.charmap_build(table),
+                        dict(zip(map(ord, table), range(256)))):
+            for replacement, encoded in (('é', b'\xe9'), (b'!', b'!')):
+                self.check_rewind(
+                    lambda s: codecs.charmap_encode(s, 'test_rewind', mapping),
+                    'é日😀z', replacement, ((b'\xe9' + encoded) * 2 + b'z', 4),
+                    [(1, 3), (1, 3)])
+
+    def test_utf16_rewind_nonbmp_capacity(self):
+        for encoding in ('utf-16', 'utf-16-le', 'utf-16-be'):
+            for cached in (False, True):
+                value = self.make_string('😀' * 1000 + '\ud800')
+                if cached:
+                    _testcapi.unicode_materialize_fsr(value)
+                calls = []
+                def handler(exc):
+                    calls.append((exc.start, exc.end))
+                    return 'x', 0 if len(calls) == 1 else exc.end
+                codecs.register_error('test_utf16_nonbmp_capacity', handler)
+                self.assertEqual(value.encode(encoding, 'test_utf16_nonbmp_capacity'),
+                                 (('😀' * 1000 + 'x') * 2).encode(encoding))
+                self.assertEqual(calls, [(1000, 1001), (1000, 1001)])
+
+    def test_codec_replacement_utf8_output(self):
+        for size in (0, 1, 5):
+            exc = UnicodeTranslateError('日' * size, 0, size, 'test')
+            result, end = codecs.replace_errors(exc)
+            self.assertEqual(result, '\ufffd' * size)
+            self.assertEqual(end, size)
+            if size:
+                self.assertEqual(_testcapi.unicode_storage(result)[0], 1)
+                self.assertEqual(_testcapi.unicode_storage(result)[3], 0)
+            exc = UnicodeEncodeError('ascii', '日' * size, 0, size, 'test')
+            self.assertEqual(codecs.replace_errors(exc), ('?' * size, size))
+
+    def test_whitespace_split_utf8_views(self):
+        text = '\u2003é\t日\x85😀\r\n\udcff\u3000'
+        words = ['é', '日', '😀', '\udcff']
+        self.check(str.split, text, words)
+        self.check(str.rsplit, text, words)
+        self.check(lambda s: s.split(None, 0), text, [text[1:]])
+        self.check(lambda s: s.rsplit(None, 0), text, [text[:-1]])
+        self.check(lambda s: s.split(None, 1), text, ['é', text[3:]])
+        self.check(lambda s: s.rsplit(None, 1), text, [text[:-4], '\udcff'])
+
+    def test_splitlines_utf8_views(self):
+        endings = ('\n', '\r', '\r\n', '\v', '\f', '\x1c', '\x1d',
+                   '\x1e', '\x85', '\u2028', '\u2029')
+        line = 'é日😀\udcff\0\x84\x86\xa0\u2027\u202a\u20a8€'
+        text = ''.join(line + ending for ending in endings) + line
+        self.check(lambda s: s.splitlines(True), text,
+                   [line + end for end in endings] + [line])
+        for text, expected in ((text, [line] * (len(endings) + 1)), ('', []),
+                               ('\r\n', ['']), ('\r\r\n', ['', '']), ('日', ['日'])):
+            self.check(str.splitlines, text, expected)
+
+    def test_zfill_utf8(self):
+        for text, width, expected in (
+            ('', 1, '0'), ('+', 3, '+00'), ('-', 1, '-'), ('-12', 5, '-0012'),
+            ('+é日😀', 7, '+000é日😀'), ('-\udcff', 4, '-00\udcff'),
+            ('\ud800', 3, '00\ud800'), ('\0+', 4, '00\0+'), ('−12', 5, '00−12')
+        ):
+            self.check(lambda s: s.zfill(width), text, expected)
+            self.assertIs(type(Str(text).zfill(width)), str)
+
+    def test_specialized_iteration_without_fsr(self):
+        def collect(value, materialize):
+            result = []
+            for ch in value:
+                result.append(ch)
+                if materialize and len(result) == 1:
+                    _testcapi.unicode_materialize_fsr(value)
+            return result
+
+        def delegate(value):
+            yield from value
+
+        for _ in range(100):
+            collect('warmup', False)
+            list(delegate('warmup'))
+        for text in ('', 'a\0z', 'é日😀', '\ud800x\udcff'):
+            expected = [text[i] for i in range(len(text))]
+            for factory in (self.make_string, Str):
+                value = factory(text)
+                before = _testcapi.unicode_storage(value)
+                self.assertEqual(collect(value, False), expected)
+                self.assertEqual(list(delegate(value)), expected)
+                self.assertEqual(_testcapi.unicode_storage(value), before)
+                self.assertEqual(collect(value, True), expected)
+                self.assertEqual(collect(value, False), expected)
+                self.assertEqual(list(delegate(value)), expected)
+
+    def test_equal_utf8_fallback(self):
+        api = import_helper.import_module('_testlimitedcapi')
+        equal = api.unicode_equaltoutf8andsize
+        for text in ('a\0é߿ࠀ日😀\U0010ffff', '\ud800', 'é\udcff'):
+            for factory in (self.make_string, Str):
+                value = factory(text)
+                before = _testcapi.unicode_storage(value)
+                encoded = text.encode('utf-8', 'surrogatepass')
+                valid = not any(0xd800 <= ord(ch) <= 0xdfff for ch in text)
+                self.assertEqual(equal(value, encoded), valid)
+                for i in range(len(encoded)):
+                    self.assertEqual(equal(value, encoded[:i]), 0)
+                    changed = encoded[:i] + bytes([encoded[i] ^ 0x80]) + encoded[i+1:]
+                    self.assertEqual(equal(value, changed), 0)
+                self.assertEqual(_testcapi.unicode_storage(value), before)
+
+    def test_percent_format_utf8(self):
+        for text, args, expected in (
+            ('日😀\udcff\0', (), '日😀\udcff\0'),
+            ('日%%😀%s\udcff', ('é日',), '日%😀é日\udcff'),
+            ('日%*.*s😀', (5, 2, 'é😀語'), '日   é😀😀'),
+            ('日%#08x/%+.2f/%c', (42, 1.5, 0xd800), '日0x00002a/+1.50/\ud800'),
+            ('日%(é(😀)\udcff\0)s末', {'é(😀)\udcff\0': '値'}, '日値末'),
+            ('%(日)s/%(😀)d', {'日': '語', '😀': 42}, '語/42'),
+        ):
+            self.check(lambda s: s % args, text, expected)
+            self.assertEqual(make_fsr(text) % args, expected)
+
+    def test_percent_format_utf8_error_positions(self):
+        for text, args, message in (
+            ('%', (1,), 'stray % at position 4'),
+            ('%10', (1,), 'stray % at position 4'),
+            ('%(日', {}, 'stray % or incomplete format key at position 4'),
+            ('%q', (1,), 'unsupported format %q at position 4'),
+            ('%😀', (1,), "stray % at position 4 or unexpected format "
+                          "character '😀' (U+1F600) at position 5"),
+            ('%\udcff', (1,), 'stray % at position 4 or unexpected format '
+                              'character U+DCFF at position 5'),
+        ):
+            text = '日😀\udcff\0' + text
+            self.check(lambda s: s % args, text, (ValueError, message))
+            with self.assertRaisesRegex(ValueError, re.escape(message)):
+                make_fsr(text) % args
+
+    def test_percent_format_utf8_cache_publication(self):
+        for factory in (self.make_string, Str):
+            value = factory('日%(😀)s\udcff%(語)s末')
+            class Mapping:
+                def __getitem__(self, key):
+                    _testcapi.unicode_materialize_fsr(value)
+                    return key
+            self.assertEqual(value % Mapping(), '日😀\udcff語末')
+
+    def test_ast_percent_format_without_fsr(self):
+        import ast
+
+        for text in ('日😀%s\udcff', '\ud800%% %r末'):
+            value = self.make_string(text)
+            tree = ast.parse("'template' % (x,)", mode='eval')
+            tree.body.left.value = value
+            before = _testcapi.unicode_storage(value)
+            code = compile(tree, '<test>', 'eval')
+            self.assertEqual(_testcapi.unicode_storage(value), before)
+            self.assertEqual(eval(code, {'x': 'é😀'}), text % ('é😀',))
+
+    def test_brace_format_utf8(self):
+        for text, args, kwargs, expected in (
+            ('日😀\udcff\0', (), {}, '日😀\udcff\0'),
+            ('日{{語}}{0}😀', ('é\ud800',), {}, '日{語}é\ud800😀'),
+            ('{１}/{٠}', ('零', '一'), {}, '一/零'),
+            ('{0[é]}/{0[١]}', ({'é': '値', 1: '一'},), {}, '値/一'),
+            ('{0:\udcff>3}', ('日',), {}, '\udcff\udcff日'),
+            ('日{日:{埋}^{幅}}末', (), {'日': '語', '埋': '😀', '幅': 5},
+             '日😀😀語😀😀末'),
+            ('日{0:08x}/{1:.2f}', (42, 1.25), {}, '日0000002a/1.25'),
+        ):
+            self.check(lambda s: s.format(*args, **kwargs), text, expected)
+            self.assertEqual(make_fsr(text).format(*args, **kwargs), expected)
+            if not args:
+                self.check(lambda s: s.format_map(kwargs), text, expected)
+                self.assertEqual(make_fsr(text).format_map(kwargs), expected)
+
+    def test_brace_format_utf8_callbacks(self):
+        for factory in (self.make_string, Str):
+            value = factory('日{名前.属性[é]:😀\udcff}末')
+            class Field:
+                def __format__(self, spec):
+                    self_test.assertEqual(spec, '😀\udcff')
+                    return spec
+            class Item:
+                属性 = {'é': Field()}
+            class Mapping:
+                def __getitem__(self, key):
+                    self_test.assertEqual(key, '名前')
+                    _testcapi.unicode_materialize_fsr(value)
+                    return Item()
+            self_test = self
+            self.assertEqual(value.format_map(Mapping()), '日😀\udcff末')
+
+    def test_brace_format_utf8_iterator_lifetime(self):
+        import _string
+        import gc
+
+        for factory in (self.make_string, Str, make_fsr):
+            value = factory('日{名前!r:😀>5}\udcff{０}末')
+            before = _testcapi.unicode_storage(value)
+            iterator = _string.formatter_parser(value)
+            self.assertEqual(next(iterator), ('日', '名前', '😀>5', 'r'))
+            self.assertEqual(_testcapi.unicode_storage(value), before)
+            _testcapi.unicode_materialize_fsr(value)
+            del value
+            gc.collect()
+            self.assertEqual(list(iterator),
+                             [('\udcff', '０', '', None), ('末', None, None, None)])
+
+            value = factory('１.属性[é\udcff][٠].末')
+            before = _testcapi.unicode_storage(value)
+            first, iterator = _string.formatter_field_name_split(value)
+            self.assertEqual(first, 1)
+            self.assertEqual(next(iterator), (True, '属性'))
+            self.assertEqual(_testcapi.unicode_storage(value), before)
+            _testcapi.unicode_materialize_fsr(value)
+            del value
+            gc.collect()
+            self.assertEqual(list(iterator),
+                             [(False, 'é\udcff'), (False, 0), (True, '末')])
+
+    def test_brace_format_utf8_iterator_after_error(self):
+        import _string
+
+        for ch in ('é', '日', '😀', '\udcff'):
+            iterator = _string.formatter_parser('{0!r' + ch + '}末')
+            with self.assertRaisesRegex(ValueError, "expected ':'"):
+                next(iterator)
+            with self.assertRaisesRegex(ValueError, "Single '}'"):
+                next(iterator)
+            self.assertEqual(list(iterator), [('末', None, None, None)])
+
+            first, iterator = _string.formatter_field_name_split('根[é]' + ch + '.末')
+            self.assertEqual(first, '根')
+            self.assertEqual(next(iterator), (False, 'é'))
+            with self.assertRaisesRegex(ValueError, 'may follow'):
+                next(iterator)
+            self.assertEqual(list(iterator), [(True, '末')])
+
+    @support.nomemtest
+    def test_brace_format_utf8_allocation_failures(self):
+        import _string
+
+        def split(name):
+            first, rest = _string.formatter_field_name_split(name)
+            return first, list(rest)
+
+        for factory in (self.make_string, make_fsr):
+            value = factory('日{名前!s:😀>5}\udcff')
+            for func, *args in (
+                (value.format_map, {'名前': '語'}),
+                (lambda: list(_string.formatter_parser(value)),),
+                (split, factory('名前.属性[é\udcff][٠]')),
+            ):
+                self.assertGreater(check_nomemory(self, func, *args, count=30), 0)
+
+    def test_format_spec_without_fsr(self):
+        for value, spec, expected in (
+            ('日', '😀>４', '😀😀😀日'),
+            (42, '\udcff>５d', '\udcff' * 3 + '42'),
+            (1.25, '>８.１f', '     1.2'),
+            (42, '０' * 10000 + '５d', '   42'),
+        ):
+            self.check(lambda s: format(value, s), spec, expected)
+        for spec in ('😀>４xx', '>１２.日f', '９' * 100):
+            self.check(lambda s: self.assertRaises(ValueError, format, 42, s),
+                       spec, None)
+
+    def test_marshal_without_fsr(self):
+        import marshal
+
+        for text in ('ascii', 'a' * 300, 'é日😀', 'a\0b', '\ud800\udcff'):
+            payload = text.encode('utf-8', 'surrogatepass')
+            self.assertEqual(marshal.dumps(self.make_string(text), 0),
+                             b'u' + len(payload).to_bytes(4, 'little') + payload)
+            for version in range(marshal.version + 1):
+                self.check(lambda s: marshal.loads(marshal.dumps(str(s), version)),
+                           text, text)
+
+    def test_maketrans_without_fsr(self):
+        for factory in (self.make_string, Str):
+            with self.subTest(factory=factory):
+                x = factory('é日😀\ud800é')
+                y = factory('a語\udcff😀b')
+                z = factory('日\ud800')
+                before = [_testcapi.unicode_storage(v) for v in (x, y, z)]
+                self.assertEqual(str.maketrans(x, y, z), {
+                    ord('é'): ord('b'), ord('日'): None,
+                    ord('😀'): ord('\udcff'), ord('\ud800'): None,
+                })
+                self.assertEqual([_testcapi.unicode_storage(v)
+                                  for v in (x, y, z)], before)
+        for text in ('日', '😀', '\ud800', '\udcff'):
+            key = self.make_string(text)
+            self.assertEqual(str.maketrans({key: 'value'}),
+                             {ord(text): 'value'})
+            self.assertEqual(_testcapi.unicode_storage(key)[3], 0)
+
+    def test_numeric_input_without_fsr(self):
+        for convert, text, expected in (
+            (int, '\u2003-１２٣\u2002', -123),
+            (float, '\u2003１２.٥\u2002', 12.5),
+            (complex, '１２+٣j', 12+3j),
+        ):
+            self.check(convert, text, expected)
+        for text in ('１２\ud800', '１２日', '１２\x7f'):
+            self.check(lambda s: self.assertRaises(ValueError, int, s), text, None)
+
+    def test_syntaxerror_basename_without_fsr(self):
+        import os
+        for tail in ('file.py', '日😀\udcff.py', ''):
+            self.check(lambda s: str(SyntaxError('bad', (s, 3, 1, 'x'))),
+                       os.sep.join(('日', '😀', tail)), f'bad ({tail}, line 3)')
+
+    def test_ucs4_without_fsr(self):
+        for text in ('café', '日😀', 'a\0b', 'a\ud800\udcffb'):
+            self.check(_testcapi.unicode_asucs4copy, text, text + '\0')
+            self.check(lambda s: _testcapi.unicode_asucs4(s, len(text), 1),
+                       text, text + '\0')
+
+    def test_fromhex_without_fsr(self):
+        for cls in (bytes, bytearray):
+            for char in ('é', '日', '😀', '\udcff'):
+                self.check(lambda s: self.assertRaisesRegex(
+                               ValueError, 'position 5', cls.fromhex, s),
+                           '00 12' + char + '34', None)
+
+    def test_single_character_consumers_without_fsr(self):
+        for text in ('日', '😀', '\ud800', '\udcff'):
+            self.check(_testcapi.getargs_C, text, ord(text))
+            self.check(lambda s: '%c' % s, text, text)
+
+    def test_module_consumers_without_fsr(self):
+        import datetime
+        import operator
+        import types
+
+        for text in ('日.😀', '.日', '日.', '日..😀', '日.\udcff'):
+            obj = 42
+            for name in reversed(text.split('.')):
+                obj = types.SimpleNamespace(**{name: obj})
+            self.check(lambda s: operator.attrgetter(s)(obj), text, 42)
+        for separator in ('日', '😀', '\ud800', '\udcff'):
+            self.check(datetime.datetime.fromisoformat,
+                       '2026-01-02' + separator + '03:04:05',
+                       datetime.datetime(2026, 1, 2, 3, 4, 5))
+        ET = import_helper.import_module('xml.etree.ElementTree')
+        root = ET.fromstring('<a><日本>😀</日本></a>')
+        # A path that is a plain tag is only read by the C accelerator.
+        for path, expected in (('日本', '😀'), ('{日}本', None)):
+            self.check(root.findtext, path, expected)
+
+    def test_import_extension_without_fsr(self):
+        # The name of the module is a part of the key of the extensions cache.
+        import importlib.machinery
+        import importlib.util
+        origin = import_helper.import_module('_testmultiphase').__file__
+        name = self.make_string('\uff3f\u30a4\u30f3\u30dd\u30fc\u30c8\u30c6\u30b9\u30c8')
+        loader = importlib.machinery.ExtensionFileLoader(name, origin)
+        spec = importlib.util.spec_from_loader(name, loader, origin=origin)
+        self.assertEqual(importlib.util.module_from_spec(spec).__name__, name)
+        self.assertFalse(_testcapi.unicode_cache_state(name) & 1)
+
+    def test_json_without_fsr(self):
+        _json = import_helper.import_module('_json')
+        scanner = _json.make_scanner(json.JSONDecoder())
+        for factory in (self.make_string, Str):
+            for text in ('café', '日😀', 'a\0\nb', '\ud800\udcff', '"\\日'):
+                with self.subTest(factory=factory, text=ascii(text)):
+                    value = factory(text)
+                    before = _testcapi.unicode_storage(value)
+                    for ascii_only, encode in (
+                        (False, _json.encode_basestring),
+                        (True, _json.encode_basestring_ascii),
+                    ):
+                        encoded = encode(value)
+                        encode_python = (json.encoder.py_encode_basestring_ascii
+                                         if ascii_only else
+                                         json.encoder.py_encode_basestring)
+                        expected = encode_python(text)
+                        self.assertEqual(encoded, expected)
+                        self.assertEqual(json.dumps(value, ensure_ascii=ascii_only),
+                                         expected)
+                        document = factory('日😀[' + encoded + ',12.5,true]')
+                        doc_before = _testcapi.unicode_storage(document)
+                        decoded = json.decoder.py_scanstring(expected, 1)[0]
+                        self.assertEqual(scanner(document, 2),
+                                         ([decoded, 12.5, True], len(document)))
+                        self.assertEqual(_testcapi.unicode_storage(document),
+                                         doc_before)
+                    self.assertEqual(_testcapi.unicode_storage(value), before)
+
+    def test_json_word_scan_boundaries(self):
+        import _json
+        chars = ''.join(map(chr, range(256))) + '\u0100\u07ff\u0800日😀\ud800\udfff'
+        for pad in range(17):
+            for ch in chars:
+                text = 'a' * pad + ch + 'z' * (32 - pad)
+                for encode, reference in (
+                    (_json.encode_basestring, json.encoder.py_encode_basestring),
+                    (_json.encode_basestring_ascii,
+                     json.encoder.py_encode_basestring_ascii),
+                ):
+                    self.assertEqual(encode(self.make_string(text)), reference(text))
+            for size in range(33):
+                text = 'a' * size
+                self.assertEqual(_json.encode_basestring(text), '"' + text + '"')
+                self.assertEqual(json.loads('"' + text + '"'), text)
+            # A control byte is legal only for non-strict scanstring.
+            text = 'a' * pad + '\0\x1f' + '日' * 9
+            document = '"' + text + '"'
+            self.assertEqual(_json.scanstring(document, 1, False),
+                             (text, len(document)))
+            with self.assertRaises(json.JSONDecodeError) as caught:
+                _json.scanstring(document, 1, True)
+            self.assertEqual(caught.exception.pos, pad + 1)
+
+    def test_json_decoded_utf8_metadata(self):
+        import _json
+        for text in ('', 'ascii', '\x7f', '\x80', 'é', 'ÿ', '\u0100',
+                     '\u07ff', '\u0800', '\ud7ff', '\ud800', '\udfff',
+                     '\ue000', '\uffff', '\U00010000', '\U0010ffff',
+                     '😀\ud800', '\udfff😀', 'ÿ\n日\0😀'):
+            for factory in (self.make_string, make_fsr, Str):
+                for ascii_only in (False, True):
+                    document = json.dumps(text, ensure_ascii=ascii_only)
+                    # Prefix changes byte offsets without changing JSON indices.
+                    value = factory('日😀' + document + 'trailing')
+                    result, end = _json.scanstring(value, 3)
+                    self.assertEqual((result, end), (text, 2 + len(document)))
+                    self.assertEqual(result.isascii(), text.isascii())
+                    self.assertEqual(result.encode('utf-8', 'surrogatepass'),
+                                     text.encode('utf-8', 'surrogatepass'))
+                    self.assertEqual(hash(result), hash(text))
+                    if any(0xd800 <= ord(ch) <= 0xdfff for ch in text):
+                        self.assertRaises(UnicodeEncodeError, result.encode)
+                    # Materialization verifies the stored width and count too.
+                    _testcapi.unicode_materialize_fsr(result)
+                    self.assertEqual(list(result), list(text))
+
+    def test_json_document_end_offsets(self):
+        decoder = json.JSONDecoder()
+        text = '日😀\udcff' * 20
+        document = json.dumps([text], ensure_ascii=False)
+        for prefix in ('', '日😀', 'é' * 100):
+            for suffix in ('', ' \n', '😀' * 100, '\udcff日'):
+                for factory in (self.make_string, make_fsr, Str):
+                    value = factory(prefix + document + suffix)
+                    self.assertEqual(decoder.raw_decode(value, len(prefix)),
+                                     ([text], len(prefix) + len(document)))
+        with self.assertRaises(json.JSONDecodeError) as caught:
+            json.loads(document + '😀')
+        self.assertEqual(caught.exception.pos, len(document))
+
+    @support.nomemtest
+    def test_json_utf8_allocation_failures(self):
+        import _json
+        for factory in (self.make_string, make_fsr, Str):
+            value = factory('é日😀\udcff\0"\\')
+            document = factory(json.dumps(str(value), ensure_ascii=False))
+            for func, *args in ((_json.encode_basestring, value),
+                                (_json.encode_basestring_ascii, value),
+                                (_json.scanstring, document, 1)):
+                failures = check_nomemory(self, func, *args, count=20)
+                self.assertGreater(failures, 0)
+                self.assertLess(failures, 20)
+
+    @support.nomemtest
+    def test_normalize_allocation_failures(self):
+        unicodedata = import_helper.import_module('unicodedata')
+        for form in ('NFC', 'NFKC'):
+            for func in (unicodedata.normalize, unicodedata.is_normalized):
+                with self.subTest(form=form, func=func.__name__):
+                    self.assertGreater(
+                        check_nomemory(self, func, form, 'e\u0301日' * 30), 0)
+
+    def test_json_escape_boundaries(self):
+        _json = import_helper.import_module('_json')
+        text = (''.join(map(chr, range(32))) + '"\\' +
+                '\x7f\x80\u07ff\u0800\ud7ff\ud800\udfff\ue000\uffff'
+                '\U00010000\U0010ffff')
+        for repeat in (1, 31):
+            value = self.make_string(text * repeat)
+            for ascii_only, encode, reference in (
+                (False, _json.encode_basestring,
+                 json.encoder.py_encode_basestring),
+                (True, _json.encode_basestring_ascii,
+                 json.encoder.py_encode_basestring_ascii),
+            ):
+                with self.subTest(repeat=repeat, ascii_only=ascii_only):
+                    expected = reference(text * repeat)
+                    self.assertEqual(encode(value), expected)
+                    self.assertEqual(
+                        json.dumps([value, value], ensure_ascii=ascii_only),
+                        '[' + expected + ', ' + expected + ']')
+                    self.assertEqual(_testcapi.unicode_storage(value)[3], 0)
+
+    def test_json_hooks_without_fsr(self):
+        _json = import_helper.import_module('_json')
+        decoder = json.JSONDecoder(parse_int=str, parse_float=str,
+                                   parse_constant=str,
+                                   object_pairs_hook=tuple, array_hook=tuple)
+        text = '{"日":[12,1.5,NaN],"😀":"\udcff"}'
+        self.check(lambda s: _json.make_scanner(decoder)(s, 0), text,
+                   ((("日", ("12", "1.5", "NaN")), ("😀", "\udcff")), len(text)))
+
+    def test_json_character_offsets(self):
+        _json = import_helper.import_module('_json')
+        scanner = _json.make_scanner(json.JSONDecoder())
+        for document, position in (
+            ('["日😀",]', 5),
+            ('{"日😀":0,}', 7),
+            ('["日😀",?]', 6),
+        ):
+            value = self.make_string(document)
+            before = _testcapi.unicode_storage(value)
+            try:
+                scanner(value, 0)
+            except json.JSONDecodeError as exc:
+                self.assertEqual(exc.pos, position)
+                self.assertIs(exc.doc, value)
+            except StopIteration as exc:
+                self.assertEqual(exc.value, position)
+            else:
+                self.fail('invalid JSON accepted')
+            self.assertEqual(_testcapi.unicode_storage(value), before)
+        value = self.make_string('日😀"a\\n語"tail')
+        before = _testcapi.unicode_storage(value)
+        self.assertEqual(_json.scanstring(value, 3), ('a\n語', 8))
+        self.assertEqual(_testcapi.unicode_storage(value), before)
+
+    def test_json_invalid_escape_offsets(self):
+        _json = import_helper.import_module('_json')
+        for document, message, position in (
+            ('"日\\u12語4"', 'Invalid \\uXXXX escape', 3),
+            ('"日\\ud800\\u日"', 'Invalid \\uXXXX escape', 9),
+            ('"日\n"', 'Invalid control character at', 2),
+            ('"日\\q"', 'Invalid \\escape', 2),
+            ('日😀', 'Unterminated string starting at', 0),
+        ):
+            with self.subTest(document=ascii(document)):
+                value = self.make_string(document)
+                before = _testcapi.unicode_storage(value)
+                with self.assertRaises(json.JSONDecodeError) as caught:
+                    _json.scanstring(value, 1)
+                self.assertEqual(caught.exception.msg, message)
+                self.assertEqual(caught.exception.pos, position)
+                self.assertEqual(_testcapi.unicode_storage(value), before)
+
+    def test_next_cursor(self):
+        for text in ('', 'ascii', 'a\0é日😀\ud800\udcffz'):
+            for factory in (self.make_string, Str):
+                value = factory(text)
+                before = _testcapi.unicode_storage(value)
+                pos = 0
+                for ch in text:
+                    saved = pos
+                    result, pos = _testinternalcapi.unicode_next(value, pos)
+                    self.assertEqual(result, ord(ch))
+                    self.assertEqual(_testinternalcapi.unicode_next(value, saved),
+                                     (result, pos))
+                self.assertEqual(_testinternalcapi.unicode_next(value, pos),
+                                 (None, pos))
+                self.assertEqual(_testcapi.unicode_storage(value), before)
+        value = self.make_string('日😀\udcff')
+        self.assertEqual(_testinternalcapi.unicode_next(value, 0), (ord('日'), 3))
+        self.assertEqual(_testinternalcapi.unicode_next(value, 3, True),
+                         (ord('😀'), 7))
+        self.assertEqual(_testinternalcapi.unicode_next(value, 7), (0xdcff, 10))
+        self.assertEqual(_testinternalcapi.unicode_next(value, 10), (None, 10))
+
+    def test_utf8_view(self):
+        for text in ('', 'ascii', 'é日😀\0\ud800\udcff'):
+            for factory in (self.make_string, Str):
+                value = factory(text)
+                before = _testcapi.unicode_storage(value)
+                view = _testcapi.unicode_utf8view(value)
+                info = _testcapi.unicode_view_info(view)
+                self.assertEqual(info[1], text.encode('utf-8', 'surrogatepass'))
+                self.assertTrue(info[-1])
+                self.assertEqual(_testcapi.unicode_storage(value), before)
+                # Generating the FSR does not invalidate the view.
+                _testcapi.unicode_materialize_fsr(value)
+                self.assertEqual(_testcapi.unicode_view_info(view), info)
+
+    def test_codec_handlers_without_fsr(self):
+        for handler in (codecs.namereplace_errors,
+                        codecs.xmlcharrefreplace_errors,
+                        codecs.backslashreplace_errors,
+                        codecs.lookup_error('surrogatepass'),
+                        codecs.lookup_error('surrogateescape')):
+            self.check(lambda s: handler(UnicodeEncodeError('utf-8', s, 2, 4, 'test')),
+                       '日😀\udc80\udcffz')
+
+    def test_csv_without_fsr(self):
+        import csv
+        import io
+        for factory in (self.make_string, Str):
+            for text in ('日😀', '日,"😀', '日\n😀', '日\0\udcff'):
+                value = factory(text)
+                ending = factory('終\r\n')
+                before = [_testcapi.unicode_storage(v) for v in (value, ending)]
+                output = io.StringIO()
+                csv.writer(output, lineterminator=ending).writerow([value])
+                expected = ('"' + text.replace('"', '""') + '"'
+                            if any(c in text for c in ',"\n') else text)
+                self.assertEqual(output.getvalue(), expected + ending)
+                line = factory(expected + '\r\n')
+                line_before = _testcapi.unicode_storage(line)
+                self.assertEqual(list(csv.reader([line])), [[text]])
+                self.assertEqual(_testcapi.unicode_storage(line), line_before)
+                self.assertEqual([_testcapi.unicode_storage(v)
+                                  for v in (value, ending)], before)
+
+    def test_pickle_and_strftime_without_fsr(self):
+        import pickle
+        import time
+        text = '日😀\0\n\r\\\x1a\ud800\udcff'
+        self.check(lambda s: pickle.loads(pickle.dumps(s, protocol=0)), text, text)
+        self.check(lambda s: time.strftime(s, (2026, 9, 20, 1, 2, 3, 6, 263, 0)),
+                   '日%Y😀\0%m\udcff%%', '日2026😀\0' '09\udcff%')
+
+    def test_expat_encoding_table_without_fsr(self):
+        expat = import_helper.import_module('pyexpat')
+        table = self.make_string(''.join(map(chr, range(128))) + '日' +
+                                 ''.join(map(chr, range(129, 256))))
+        def decode(data, errors='strict'):
+            self.assertEqual(bytes(data), bytes(range(256)))
+            return table, 256
+        def search(name):
+            if name == 'test_utf8_cursor_expat':
+                return codecs.CodecInfo(name=name, encode=codecs.latin_1_encode,
+                                        decode=decode)
+        codecs.register(search)
+        try:
+            parser = expat.ParserCreate('test_utf8_cursor_expat')
+            output = []
+            parser.CharacterDataHandler = output.append
+            parser.Parse(b'<x>\x80</x>', True)
+            self.assertEqual(output, ['日'])
+            self.assertEqual(_testcapi.unicode_storage(table)[3], 0)
+        finally:
+            codecs.unregister(search)
+
+    def test_normalization_without_fsr(self):
+        ud = import_helper.import_module('unicodedata')
+        for database in (ud, ud.ucd_3_2_0):
+            for text in ('日😀', 'a\u0315\u0300', 'x\u0315\u0300', '\uac01',
+                         '\ufdfa', 'x\ud800\udcff'):
+                for form in ('NFC', 'NFKC'):
+                    expected = database.normalize(form, text)
+                    if expected is not text:
+                        self.assertFalse(
+                            _testcapi.unicode_cache_state(expected) & 1)
+                    self.check(lambda s: database.normalize(form, s), text, expected)
+                    self.check(lambda s: database.is_normalized(form, s), text,
+                               expected == text)
+        for text, category in (('日', 'Lo'), ('😀', 'So'), ('\udcff', 'Cs')):
+            self.check(ud.category, text, category)
+
+    def test_graphemes_without_fsr(self):
+        ud = import_helper.import_module('unicodedata')
+        pieces = ['a\u0301', '🇯🇵', '👩\u200d💻', '\r\n', '\udcff']
+        text = ''.join(pieces)
+        for args, expected in (((), pieces), ((2, -1), pieces[1:-1]),
+                               ((PY_SSIZE_T_MAX,), [])):
+            self.check(lambda s: list(map(str, ud.iter_graphemes(s, *args))),
+                       text, expected)
+        value = self.make_string(text)
+        iterator = ud.iter_graphemes(value)
+        self.assertEqual(str(next(iterator)), pieces[0])
+        _testcapi.unicode_materialize_fsr(value)
+        self.assertEqual(list(map(str, iterator)), pieces[1:])
+
+    def test_decimal_input_without_fsr(self):
+        decimal = import_helper.import_module('_decimal')
+        Decimal = decimal.Decimal
+        for text, expected in (('\u2003１２_٣.٥\u2002', '123.5'),
+                               ('１２_ ', '12'), ('_１２_', '12')):
+            self.check(Decimal, text, Decimal(expected))
+        for text in ('１２ _ ', '１２\u2003_', '１２\0', '１２\udcff'):
+            self.check(lambda s: self.assertRaises(decimal.InvalidOperation, Decimal, s),
+                       text, None)
+        self.check(decimal.Context().create_decimal, '１２.٥', Decimal('12.5'))
+
+    def test_position_index(self):
+        # Code point offsets of a long non-ASCII string are resolved with a
+        # position index.  The FSR is never needed for them.
+        chars = ['a', 'é', '日', '😀', '\udcff', '\0', ' ']
+        rng = random.Random(1234)
+        findchar = _testlimitedcapi.unicode_findchar
+        for length in (1, 63, 64, 65, 128, 129, 130, 257, 1000, 4099):
+            text = ''.join(rng.choices(chars, k=length - 1)) + '日'
+            model = list(text)
+            with self.subTest(length=length):
+                value = self.make_string(text)
+                self.assertEqual(_testcapi.unicode_cache_state(value), 0)
+                # Positions near either end are found by scanning.
+                for i in range(min(length, 64)):
+                    self.assertEqual(value[i], model[i])
+                    self.assertEqual(value[-1 - i], model[-1 - i])
+                self.assertEqual(value[:10], text[:10])
+                self.assertEqual(value[-10:], text[-10:])
+                self.assertEqual(_testcapi.unicode_cache_state(value), 0)
+                for i in range(length):
+                    self.assertEqual(value[i], model[i])
+                self.assertEqual(_testcapi.unicode_cache_state(value),
+                                 2 if length > 129 else 0)
+                for _ in range(200):
+                    i = rng.randrange(length + 1)
+                    j = rng.randrange(length + 1)
+                    step = rng.choice((1, 2, 3, -1, -5))
+                    self.assertEqual(value[i:j], ''.join(model[i:j]))
+                    self.assertEqual(value[i:j:step],
+                                     ''.join(model[i:j:step]))
+                    sub = ''.join(model[i:i + 2])
+                    self.assertEqual(value.find(sub, i), i)
+                    self.assertEqual(value.find(sub, j), text.find(sub, j))
+                    self.assertEqual(value.rfind(sub, i, j),
+                                     text.rfind(sub, i, j))
+                    self.assertEqual(value.count(sub, i, j),
+                                     text.count(sub, i, j))
+                    self.assertEqual(value.startswith(sub, i), True)
+                    self.assertEqual(value.endswith(sub, j, i + 2),
+                                     j <= i or not sub)
+                    it = iter(value)
+                    it.__setstate__(i)
+                    self.assertEqual(''.join(it), ''.join(model[i:]))
+                # The byte offset of a match is converted back.
+                for i in range(length):
+                    ch = ord(model[i])
+                    self.assertEqual(findchar(value, ch, i, length, 1), i)
+                    self.assertEqual(findchar(value, ch, 0, i + 1, -1), i)
+                self.assertEqual(_testcapi.unicode_cache_state(value) & 1, 0)
+
+    def test_position_index_and_fsr(self):
+        # The two caches can be created in either order and share one slot.
+        text = 'aé日😀' * 100
+        for index_first in (False, True):
+            with self.subTest(index_first=index_first):
+                value = self.make_string(text)
+                size = value.__sizeof__()
+                if index_first:
+                    self.assertEqual(value[200], text[200])
+                    self.assertEqual(_testcapi.unicode_cache_state(value), 2)
+                _testcapi.unicode_materialize_fsr(value)
+                if not index_first:
+                    self.assertEqual(_testcapi.unicode_cache_state(value), 1)
+                    self.assertEqual(value.find('日', 201), text.find('日', 201))
+                self.assertEqual(_testcapi.unicode_cache_state(value), 3)
+                self.assertEqual(value[200], text[200])
+                self.assertEqual(value[150:250], text[150:250])
+                # 400 code points, 1000 bytes
+                index_size = (struct.calcsize('2P')
+                              + 8 * struct.calcsize('n16B')
+                              + 4 * struct.calcsize('n'))
+                self.assertEqual(value.__sizeof__(),
+                                 size + index_size + 4 * (len(text) + 1))
+
+    def test_utf8_offsets_and_slices(self):
+        # _PyUnicode_UTF8OffsetFromIndex(), _PyUnicode_UTF8IndexFromOffset()
+        # and _PyUnicode_UTF8Slice() never need the FSR.
+        utf8_slice = _testinternalcapi.unicode_utf8_slice
+        def offset(text, index):
+            return len(text[:index].encode('utf-8', 'surrogatepass'))
+        rng = random.Random(5678)
+        chars = ['a', '\x80', 'é', '\u07ff', '\u0800', '日', '\uffff', '😀',
+                 '\U0010ffff', '\udcff', '\0']
+        texts = ['', 'ascii' * 100, 'é', 'é' * 64, '日' * 129]
+        texts += [''.join(rng.choices(chars, k=k)) + '日'
+                  for k in (1, 63, 64, 65, 128, 300, 1000)]
+        for text in texts:
+            length = len(text)
+            for cls in (str, Str):
+                with self.subTest(text=ascii(text[:20]), cls=cls):
+                    value = cls(self.make_string(text))
+                    fsr = _testcapi.unicode_cache_state(value) & 1
+                    pairs = [(0, 0), (0, length), (length, length),
+                             (length // 2, length // 2), (length // 2, length)]
+                    for _ in range(50):
+                        i = rng.randrange(length + 1)
+                        pairs.append((i, rng.randrange(i, length + 1)))
+                    for i, j in pairs:
+                        *positions, result = utf8_slice(value, i, j)
+                        self.assertEqual(positions, [offset(text, i),
+                                                     offset(text, j), i, j])
+                        self.assertEqual(result, text[i:j])
+                        self.assertIs(type(result), str)
+                        if i == j:
+                            self.assertIs(result, '')
+                        elif j - i == length and cls is str:
+                            self.assertIs(result, value)
+                    self.assertEqual(_testcapi.unicode_cache_state(value) & 1,
+                                     fsr)
+
+    def test_native_operations(self):
+        for text in ('café', '日本語', 'a😀b', 'x\0é', '\ud800\udc00'):
+            with self.subTest(text=ascii(text)):
+                value = self.make_string(text)
+                other = self.make_string(text)
+                self.assertEqual(len(value), len(text))
+                self.assertEqual(hash(value), hash(other))
+                self.assertEqual(value, other)
+                self.assertFalse(value < other)
+                self.assertEqual(list(value), list(text))
+                self.assertEqual([c for c in value], list(text))
+                self.assertEqual(value + other, text + text)
+                self.assertEqual({value: 42}[other], 42)
+                self.assertEqual('{}'.format(value), text)
+                self.assertEqual(_testcapi.unicode_storage(value)[3], 0)
+                self.assertEqual(_testcapi.unicode_storage(other)[3], 0)
+
+    def test_surrogate_boundaries(self):
+        high = self.make_string('a\ud800')
+        low = self.make_string('\udc00b')
+        combined = high + low
+        self.assertEqual(len(combined), 4)
+        self.assertEqual(combined.encode('utf-8', 'surrogatepass'),
+                         b'a\xed\xa0\x80\xed\xb0\x80b')
+        self.assertRaises(UnicodeEncodeError, combined.encode, 'utf-8')
+        self.assertRaises(UnicodeEncodeError, _testcapi.unicode_asutf8, combined, 0)
+        raw = b'a\x80\xffb'
+        value = raw.decode('utf-8', 'surrogateescape')
+        self.assertEqual(_testcapi.unicode_storage(value)[2], 1)
+        self.assertEqual(value.encode('utf-8', 'surrogateescape'), raw)
+
+    def test_decoder_native_outputs(self):
+        text = '日😀\udcff'
+        cases = [(encoding, text.encode(encoding, 'surrogatepass'),
+                  'surrogatepass', text)
+                 for encoding in ('utf-8', 'utf-7', 'utf-16-le', 'utf-16-be',
+                                  'utf-32-le', 'utf-32-be', 'unicode_escape',
+                                  'raw_unicode_escape')]
+        cases.extend((
+            ('ascii', b'x\xff', 'surrogateescape', 'x\udcff'),
+            ('utf-8', b'\xe6\x97\xa5\xff', 'replace', '日\ufffd'),
+            ('euc_jis_2004', b'\xa4\xf7', 'strict', 'か\u309a'),
+        ))
+        for encoding, raw, errors, expected in cases:
+            with self.subTest(encoding=encoding, errors=errors):
+                result = raw.decode(encoding, errors)
+                self.assertEqual(result, expected)
+                state = _testcapi.unicode_storage(result)
+                self.assertEqual((state[0], state[3]), (1, 0))
+                self.assertEqual(state[2], int(any(
+                    0xd800 <= ord(ch) <= 0xdfff for ch in expected)))
+
+    def test_replace_utf8(self):
+        cases = (
+            ('日本日本語', '日本', '😀', '😀😀語'),
+            ('ééé', 'éé', '日本', '日本é'),
+            ('a😀b', '', '日', '日a日😀日b日'),
+            ('a\0日\0', '\0', '😀', 'a😀日😀'),
+            ('\ud800\udc00', '\ud800', '', '\udc00'),
+            ('\ud800x', 'x', '\udc00', '\ud800\udc00'),
+            ('a\udcffb', '\udcff', 'x', 'axb'),
+            ('a😀a', '😀', '', 'aa'),
+            ('日本', '日本', 'é', 'é'),
+            ('😀', '😀', '', ''),
+            ('日本', 'missing', '😀', '日本'),
+            ('', '', '日本', '日本'),
+        )
+        for text, old, new, expected in cases:
+            for limit in (-1, 0, 1, 2, sys.maxsize):
+                with self.subTest(text=ascii(text), old=ascii(old), limit=limit):
+                    value, sub, replacement = map(self.make_string, (text, old, new))
+                    operands = (value, sub, replacement)
+                    before = [_testcapi.unicode_storage(s) for s in operands]
+                    # Also exercise noncompact UTF-8 input.
+                    reference = Str(text).replace(old, new, limit)
+                    result = value.replace(sub, replacement, limit)
+                    self.assertEqual(result, reference)
+                    if limit < 0:
+                        self.assertEqual(result, expected)
+                    self.assertEqual([_testcapi.unicode_storage(s) for s in operands], before)
+                    state = _testcapi.unicode_storage(result)
+                    if state[0]:
+                        self.assertEqual(state[2], any(
+                            0xd800 <= ord(ch) <= 0xdfff for ch in result))
+                        if len(result) > 1:
+                            self.assertEqual(state[3], 0)
+                    self.assertEqual(result.encode('utf-8', 'surrogatepass'),
+                                     reference.encode('utf-8', 'surrogatepass'))
+
+    def test_count_replace_mixed_storage(self):
+        for ch in (0xe9, 0x65e5, 0xd800, 0x1f600):
+            legacy = _testcapi.unicode_new(4, ch)
+            compact = self.make_string(chr(ch) * 4)
+            for value in (legacy, compact):
+                for old in (legacy, compact):
+                    self.assertEqual(value.count(old), 1)
+                    self.assertEqual(value.replace(old, '日本'), '日本')
+                    self.assertEqual(value.replace(old, legacy), compact)
+
+    def test_bounded_operations(self):
+        bounds = (-50, -3, -1, 0, 1, 3, 50, sys.maxsize)
+        needles = [(sub, make(sub))
+                   for sub in ('', 'a', 'é', '日', '日本', '😀', '\0', 'z', '\ud800',
+                               '\ud800\udc00', '\udcff', 'missing')
+                   for make in (self.make_string, make_fsr, Str)]
+        for text in ('', 'aaaa', 'ééaé', 'a日本z', '日本日本語', 'a😀😀z',
+                     'é日本😀日\0\ud800\udc00日', 'a\0\ud800\udcffz'):
+            chars = list(text)
+            values = [self.make_string(text), self.make_string(text), Str(text),
+                      make_fsr(text)]
+            _testcapi.unicode_materialize_fsr(values[1])
+            before = [_testcapi.unicode_storage(s) for s in values]
+            for sub, needle in needles:
+                found = any(chars[i:i + len(sub)] == list(sub)
+                            for i in range(len(chars) - len(sub) + 1))
+                for value in values:
+                    self.assertEqual(needle in value, found)
+            for start, end in itertools.product(bounds, repeat=2):
+                lo = max(len(chars) + start, 0) if start < 0 else start
+                hi = max(len(chars) + end, 0) if end < 0 else min(end, len(chars))
+                for value in values:
+                    self.assertEqual(value[start:end], ''.join(chars[start:end]))
+                for sub, needle in needles:
+                    size = len(sub)
+                    matches = [i for i in range(lo, hi - size + 1)
+                               if chars[i:i + size] == list(sub)]
+                    count = pos = 0
+                    for i in matches:
+                        if i >= pos:
+                            count += 1
+                            pos = i + size
+                    expected = (matches[0] if matches else -1,
+                                matches[-1] if matches else -1, count,
+                                lo in matches, hi - size in matches)
+                    with self.subTest(text=ascii(text), sub=ascii(sub),
+                                      start=start, end=end):
+                        for value in values:
+                            self.assertEqual((value.find(needle, start, end),
+                                              value.rfind(needle, start, end),
+                                              value.count(needle, start, end),
+                                              value.startswith(needle, start, end),
+                                              value.endswith(needle, start, end)),
+                                             expected)
+            # The FSR-primary string is searched in its UTF-8 copy.
+            before[-1] = (*before[-1][:4],
+                          len(text.encode('utf-8', 'surrogatepass')))
+            self.assertEqual([_testcapi.unicode_storage(s) for s in values], before)
+
+    def test_search_fsr_primary(self):
+        # in, find(), rfind() and count() search the UTF-8 copy of a
+        # FSR-primary string.
+        rng = random.Random(4321)
+        findchar = _testlimitedcapi.unicode_findchar
+        for chars in ('aé', 'aé日', 'aé日😀\udcff\0'):
+            text = ''.join(rng.choices(chars, k=999)) + '本'
+            encoded = text.encode('utf-8', 'surrogatepass')
+            value = make_fsr(text)
+            with self.subTest(chars=ascii(chars)):
+                self.assertEqual(value.expandtabs(), text)
+                # PyUnicode_FindChar() reads the FSR in place.
+                for ch in (chars[-1], '本', 'z', '\U0010ffff'):
+                    for i, j in ((0, 1000), (1, 999), (500, 400), (990, 1000)):
+                        self.assertEqual(findchar(value, ord(ch), i, j, 1),
+                                         text.find(ch, i, j))
+                        self.assertEqual(findchar(value, ord(ch), i, j, -1),
+                                         text.rfind(ch, i, j))
+                self.assertEqual(utf8_view(value), (encoded, False))
+                for sub in (chars[-1], '本', text[500:510], 'z', '\U0010ffff'):
+                    self.assertEqual(sub in value, sub in text)
+                    self.assertEqual(sub in make_fsr(text), sub in text)
+                for _ in range(100):
+                    i, j = rng.randrange(1001), rng.randrange(1001)
+                    sub = text[i:i + 2]
+                    self.assertEqual(value.find(sub, i), i)
+                    self.assertEqual(value.find(sub, j), text.find(sub, j))
+                    self.assertEqual(value.rfind(sub, i, j),
+                                     text.rfind(sub, i, j))
+                    self.assertEqual(value.count(sub, i, j),
+                                     text.count(sub, i, j))
+                self.assertEqual(utf8_view(value), (encoded, True))
+                # A set of more than 8 characters is searched in place.
+                for stripchars in ('0123456789a', '0123456789' + chars[1:]):
+                    kept = [i for i, ch in enumerate(text)
+                            if ch not in set(stripchars)]
+                    for make in (self.make_string, make_fsr):
+                        self.assertEqual(value.strip(make(stripchars)),
+                                         text[kept[0]:kept[-1] + 1])
+
+    def test_bounded_capi_do_not_materialize_fsr(self):
+        value = self.make_string('a日本z')
+        self.assertEqual(
+            _testlimitedcapi.unicode_findchar(value, ord('日'), 1, 3, 1), 1)
+        self.assertEqual(_testcapi.unicode_storage(value)[3], 0)
+
+        value = self.make_string('a日本z')
+        copied, count = _testcapi.unicode_copycharacters(
+            '日xxx', 0, value, 1, 2)
+        self.assertEqual((copied, count), ('日本\0\0', 2))
+        self.assertEqual(_testcapi.unicode_storage(value)[3], 0)
+
+    def test_cached_search_overestimated_width(self):
+        for ch in ('a', 'é', '\udcff'):
+            needle, _ = _testcapi.unicode_writechar('😀', 0, ord(ch))
+            value = self.make_string(ch * 4)
+            _testcapi.unicode_materialize_fsr(value)
+            self.assertEqual(value.find(needle, 1), 1)
+            self.assertEqual(value.rfind(needle, 0, 3), 2)
+            self.assertTrue(value.startswith(needle, 1))
+            self.assertTrue(value.endswith(needle, 0, 3))
+            # A multi-character overestimated needle exercises conversion.
+            needle, _ = _testcapi.unicode_writechar('b😀', 1, ord(ch))
+            value = self.make_string(('b' + ch) * 2)
+            _testcapi.unicode_materialize_fsr(value)
+            self.assertEqual(value.find(needle, 1), 2)
+            self.assertEqual(value.rfind(needle, 0, 3), 0)
+
+    def test_unified_operations_mixed_storage(self):
+        # Check each operand independently: views may borrow primary storage
+        # or own a temporary encoding, including surrogatepass sequences.
+        for factories in itertools.product((self.make_string, make_fsr, Str), repeat=3):
+            s, needle, replacement = operands = [
+                factory(text) for factory, text in
+                zip(factories, ('a日\udcff日\tZ', '日', '😀'))]
+            before = [_testcapi.unicode_storage(x) for x in operands]
+            self.assertTrue(s.startswith(needle, 1))
+            self.assertTrue(s.endswith(needle, 0, 4))
+            self.assertEqual(s.replace(needle, replacement), 'a😀\udcff😀\tZ')
+            self.assertEqual(s.split(needle), ['a', '\udcff', '\tZ'])
+            self.assertEqual(s.rsplit(needle, 1), ['a日\udcff', '\tZ'])
+            self.assertEqual(s.partition(needle), ('a', '日', '\udcff日\tZ'))
+            self.assertEqual(s.rpartition(needle), ('a日\udcff', '日', '\tZ'))
+            self.assertEqual(s.expandtabs(4), 'a日\udcff日    Z')
+            self.assertEqual(s.upper(), 'A日\udcff日\tZ')
+            self.assertEqual(s.lower(), 'a日\udcff日\tz')
+            self.assertEqual(s.title(), 'A日\udcff日\tZ')
+            self.assertEqual(s.capitalize(), 'A日\udcff日\tz')
+            self.assertEqual(s.swapcase(), 'A日\udcff日\tz')
+            self.assertEqual(s.casefold(), 'a日\udcff日\tz')
+            self.assertEqual([_testcapi.unicode_storage(x) for x in operands], before)
+            # A FSR-primary string is searched in its UTF-8 copy.
+            self.assertIn(needle, s)
+            self.assertEqual(s.find(needle), 1)
+            self.assertEqual(s.rfind(needle), 3)
+            self.assertEqual(s.count(needle), 2)
+            self.assertEqual(utf8_view(s),
+                             ('a日\udcff日\tZ'.encode('utf-8', 'surrogatepass'), True))
+            self.assertRaises(UnicodeEncodeError, _testcapi.unicode_asutf8, s, 0)
+
+    def test_unified_operations_overestimated_width(self):
+        # C writes can leave FSR-primary strings with an overestimated kind.
+        needle, _ = _testcapi.unicode_writechar('😀', 0, ord('a'))
+        self.assertIn(needle, 'abc')
+        self.assertEqual('abc'.find(needle), 0)
+        self.assertEqual('abc'.count(needle), 1)
+        self.assertEqual('abc'.split(needle), ['', 'bc'])
+        self.assertEqual('abc'.replace(needle, 'X'), 'Xbc')
+        value, _ = _testcapi.unicode_writechar('\t😀', 1, ord('a'))
+        self.assertEqual(value.expandtabs(2), '  a')
+        self.assertEqual(value.upper(), '\tA')
+
+    def test_copy_operations_overestimated_width(self):
+        for text in ('a', 'é', '\udcff'):
+            value, _ = _testcapi.unicode_writechar('😀', 0, ord(text))
+            for operation in (lambda x: x * 3,
+                              lambda x: x + 'b', lambda x: 'b' + x,
+                              lambda x: x.join(['a', 'b']),
+                              lambda x: ''.join([x, x]),
+                              lambda x: x.center(5, ' '),
+                              lambda x: x.strip('a'), repr):
+                with self.subTest(text=ascii(text), operation=operation):
+                    actual = operation(value)
+                    expected = operation(text)
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(actual.encode('utf-8', 'surrogatepass'),
+                                     expected.encode('utf-8', 'surrogatepass'))
+                    self.assertEqual(actual.isascii(), expected.isascii())
+                    if '\udcff' in actual:
+                        self.assertRaises(UnicodeEncodeError, actual.encode)
+
+    def test_compare_storage_combinations(self):
+        texts = ('', 'a', 'é', '日', '\ud7ff', '\ud800', '\udcff',
+                 '\ue000', '😀', '日\0', '日日')
+        values = [(list(map(ord, text)), factory(text)) for text in texts
+                  for factory in (self.make_string, make_fsr, Str)]
+        for (a, left), (b, right) in itertools.product(values, repeat=2):
+            self.assertEqual((left > right) - (left < right), (a > b) - (a < b))
+            self.assertEqual(left == right, a == b)
+
+    def test_remove_affix_mixed_storage(self):
+        text = '日\udcffé😀a日'
+        for factory, make_affix in itertools.product(
+                (self.make_string, make_fsr, Str), repeat=2):
+            for n in range(len(text) + 1):
+                with self.subTest(factory=factory, make_affix=make_affix, n=n):
+                    s = factory(text)
+                    before = _testcapi.unicode_storage(s)
+                    self.assertEqual(s.removeprefix(make_affix(text[:n])),
+                                     text[n:])
+                    self.assertEqual(s.removesuffix(make_affix(text[n:])),
+                                     text[:n])
+                    self.assertEqual(s.removeprefix(make_affix(text[1:])),
+                                     text)
+                    self.assertEqual(_testcapi.unicode_storage(s), before)
+
+    def test_utf8_case_conversion_caseless(self):
+        # Kana, CJK ideographs, Hangul syllables, surrogates and private use
+        # characters are copied by the case conversions.  The characters
+        # before, between and after these ranges are not all caseless.
+        chars = ''.join(map(chr, range(0x2f00, 0xf200)))
+        operations = (str.upper, str.lower, str.title, str.capitalize,
+                      str.swapcase, str.casefold)
+        for text in (chars, 'a' + 'a'.join(chars) + 'a',
+                     ''.join('AΣ' + c for c in chars),
+                     ''.join(c + 'Σ' for c in chars),
+                     '\u3042', '\u3042a', 'a\u3042', 'a\u3042\uac00\ue000a',
+                     'ǆ\u3042ǆ', '\udcff\u3042\ud800'):
+            for operation in operations:
+                self.check(operation, text)
+
+    def test_utf8_splitlines_alignment(self):
+        # A line boundary or a character that looks like one is found at any
+        # position, also when another one precedes or follows it.
+        chars = ('\0', '\x01', '\x1c', '\x1f', ' ', '\n', '\r', '\x7f', '\x85',
+                 '\xa9', '\u2027', '\u2028', '\u2029', 'x', '\u3042', '😀')
+        for a, b in itertools.product(chars, repeat=2):
+            for pad in range(9):
+                text = 'x' * pad + a + b + '\u3042' * 5
+                self.check(lambda s: s.splitlines(True), text)
+
+    def test_utf8_copy_and_scan_methods(self):
+        operations = [
+            repr,
+            lambda s: s.split('日', 2),
+            lambda s: s.rsplit('日', 2),
+            lambda s: s.split(None, 2),
+            lambda s: s.rsplit(None, 2),
+            lambda s: s.split(None, 0),
+            lambda s: s.rsplit(None, 0),
+            lambda s: s.splitlines(),
+            lambda s: s.splitlines(True),
+            lambda s: s.partition('日'),
+            lambda s: s.rpartition('日'),
+            lambda s: s.strip(),
+            lambda s: s.lstrip(),
+            lambda s: s.rstrip(),
+            lambda s: s.strip('日😀\udcff'),
+            lambda s: s.removeprefix('日'),
+            lambda s: s.removesuffix('日'),
+            lambda s: s[1:-1],
+            lambda s: s.join([s, '😀', s]),
+            lambda s: s * 3,
+            lambda s: s.ljust(30, '😀'),
+            lambda s: s.rjust(30, '\udcff'),
+            lambda s: s.center(30, '日'),
+            lambda s: s.zfill(30),
+            lambda s: s.expandtabs(4),
+        ]
+        for name in ('islower', 'isupper', 'istitle', 'isspace', 'isalpha',
+                     'isalnum', 'isdecimal', 'isdigit', 'isnumeric',
+                     'isidentifier', 'isprintable', 'upper', 'lower', 'title',
+                     'capitalize', 'swapcase', 'casefold'):
+            operations.append(getattr(str, name))
+        for text in ('日日本😀\udcff日', '\u3000é\t日\r\n😀\x85日\u2028\u3000',
+                     '\ud800x\udc00', '-日本😀', '+\udcff', 'Éabc\0日', 'éé',
+                     'AΣ', 'AΣA', 'A\u0345Σ\u0301', 'AΣ\u0345A', 'Σ\u0301',
+                     'ßİﬃǅ', '\U00010400\U00010428', 'AΣ\udcffΣ\ud800', 'AΣ\0ΣA'):
+            for operation in operations:
+                self.check(operation, text)
+
+    @support.nomemtest
+    def test_operation_allocation_failures(self):
+        # UTF-8 operands are used directly, FSR-primary ones through a view.
+        for factory in (self.make_string, make_fsr, Str):
+            s, sub, fill = map(factory, (' AΣ日\t本\udcff日\n ', '日', '😀'))
+            before = [_testcapi.unicode_storage(x) for x in (s, sub, fill)]
+            failures = 0
+            for name, *args in (
+                ('startswith', sub), ('endswith', sub), ('replace', sub, fill),
+                ('split', sub), ('rsplit', sub), ('rsplit', None, 1),
+                ('partition', sub), ('rpartition', sub), ('splitlines',),
+                ('strip',), ('strip', sub), ('__getitem__', slice(1, -1)),
+                ('join', [s, fill]), ('__mul__', 3), ('center', 25, fill),
+                ('zfill', 25), ('expandtabs', 4), ('__repr__',), ('upper',),
+                ('lower',), ('title',), ('capitalize',), ('swapcase',), ('casefold',),
+            ):
+                with self.subTest(factory=factory, name=name):
+                    failures += check_nomemory(self, getattr(s, name), *args)
+            self.assertGreater(failures, 0)
+            self.assertEqual([_testcapi.unicode_storage(x)
+                              for x in (s, sub, fill)], before)
+            # A FSR-primary string is searched in its UTF-8 copy.
+            for name in ('__contains__', 'find', 'rfind', 'count'):
+                with self.subTest(factory=factory, name=name):
+                    check_nomemory(self, getattr(s, name), sub)
+
+    @support.nomemtest
+    def test_utf8_replace_allocation_failure(self):
+        s, old, new = map(self.make_string, ('日本日本', '日本', '😀😀'))
+        # Counting the matches does not allocate; creating the result does.
+        self.assertEqual(_testcapi.call_with_nomemory(0, 0, s.count, old), 2)
+        with self.assertRaises(MemoryError):
+            _testcapi.call_with_nomemory(0, 1, s.replace, old, new)
+        for value in (s, old, new):
+            self.assertEqual(_testcapi.unicode_storage(value)[3], 0)
+
+    @threading_helper.requires_working_threading()
+    def test_concurrent_fsr_publication(self):
+        value = self.make_string('a日本語😀' * 100)
+        self.assertEqual(_testcapi.unicode_storage(value)[3], 0)
+        before = value.__sizeof__()
+
+        def read():
+            for _ in range(50):
+                self.assertTrue(value.isprintable())
+                self.assertEqual(value.find('日'), 1)
+                self.assertEqual(value.find('日本', 5), 6)
+                self.assertTrue(value.startswith('日本', 6))
+                self.assertTrue(value.endswith('日本', 0, 8))
+                self.assertEqual(value[6:8], '日本')
+                _testcapi.unicode_materialize_fsr(value)
+                self.assertEqual(value[1], '日')
+                self.assertEqual(value[-1], '😀')
+
+        threading_helper.run_concurrently(read, nthreads=8)
+        self.assertEqual(value.__sizeof__() - before, 4 * (len(value) + 1))
+
+    @threading_helper.requires_working_threading()
+    def test_concurrent_utf8_publication(self):
+        # The threads share one UTF-8 copy of a FSR-primary string.
+        for text in ('é日😀' * 100, 'é\ud800' * 100):
+            value = make_fsr(text)
+            size = value.__sizeof__() + text.__sizeof__()
+            encoded = text.encode('utf-8', 'surrogatepass')
+
+            def use():
+                self.assertFalse(value.isascii())
+                if '\ud800' in text:
+                    with self.assertRaises(UnicodeEncodeError):
+                        _testcapi.unicode_asutf8(value, 0)
+                else:
+                    self.assertEqual(
+                        _testcapi.unicode_asutf8(value, len(encoded)), encoded)
+                self.assertEqual(hash(value), hash(text))
+                self.assertEqual(value.encode('utf-8', 'surrogatepass'),
+                                 encoded)
+
+            threading_helper.run_concurrently(use, nthreads=8)
+            self.assertEqual(value.__sizeof__(), size)
+
+    def test_hash_caches_fsr_utf8(self):
+        for ch in (0xa1, 0x100, 0xd800, 0xdcff, 0x10000):
+            surrogate = 0xd800 <= ch <= 0xdfff
+            for pre_cached in (False, True):
+                with self.subTest(ch=ch, pre_cached=pre_cached):
+                    value = _testcapi.unicode_new(3, ch)
+                    expected = chr(ch) * 3
+                    encoded = expected.encode('utf-8', 'surrogatepass')
+                    # The cache is a UTF-8 str object.
+                    size = value.__sizeof__() + expected.__sizeof__()
+                    if pre_cached:
+                        if surrogate:
+                            with self.assertRaises(UnicodeEncodeError):
+                                _testcapi.unicode_asutf8(value, 0)
+                        else:
+                            _testcapi.unicode_asutf8(value, 0)
+                        self.assertEqual(value.__sizeof__(), size)
+                    self.assertEqual(hash(value), hash(expected))
+                    self.assertEqual(value.__sizeof__(), size)
+                    self.assertEqual(utf8_view(value), (encoded, True))
+                    if surrogate:
+                        for _ in range(2):
+                            with self.assertRaises(UnicodeEncodeError):
+                                _testcapi.unicode_asutf8(value, 0)
+                            with self.assertRaises(UnicodeEncodeError):
+                                value.encode('utf-8')
+                        self.assertEqual(value.encode('utf-8', 'surrogatepass'),
+                                         encoded)
+                        self.assertEqual(value.encode('utf-8', 'ignore'), b'')
+                    else:
+                        self.assertEqual(_testcapi.unicode_asutf8(value, len(encoded) + 1),
+                                         encoded + b'\0')
+                    self.assertEqual(value.__sizeof__(), size)
+                    self.assertEqual(value, expected)
+
+    def test_hash_caches_fsr_primary_utf8(self):
+        for ch in (ord('a'), ord('é'), 0xd800):
+            value, _ = _testcapi.unicode_writechar('😀', 0, ch)
+            expected = chr(ch)
+            encoded = expected.encode('utf-8', 'surrogatepass')
+            self.assertEqual(hash(value), hash(expected))
+            self.assertEqual(utf8_view(value), (encoded, True))
+            if ch == 0xd800:
+                with self.assertRaises(UnicodeEncodeError):
+                    _testcapi.unicode_asutf8(value, 0)
+            else:
+                self.assertEqual(_testcapi.unicode_asutf8(value, len(encoded) + 1),
+                                 encoded + b'\0')
+
+    def test_raw_write_after_utf8_cache(self):
+        # PyUnicode_WRITE() after hash() or PyUnicode_AsUTF8() leaves a stale
+        # UTF-8 copy.  Results may be stale, but they must be consistent.
+        ctypes = import_helper.import_module('ctypes')
+        data = ctypes.pythonapi.PyUnicode_DATA
+        data.restype = ctypes.c_void_p
+        data.argtypes = [ctypes.py_object]
+        for old, new in ((0x3042, 'a'), (0x3042, 'é'), (0x3042, '\ud800'),
+                         (0xd800, '日')):
+            value = _testcapi.unicode_new(100, old)
+            hash(value)
+            ctypes.memmove(data(value), (new * 100).encode('utf-16', 'surrogatepass')[2:], 200)
+            stale = chr(old) * 100
+            for func in (lambda s: s * 2, lambda s: s.center(110),
+                         lambda s: ''.join([s, 'b']), lambda s: s.zfill(110),
+                         lambda s: 'é' + s, lambda s: f'{s}é', Str):
+                with self.subTest(old=ascii(chr(old)), new=ascii(new)):
+                    result = func(value)
+                    self.assertIn(result, (func(stale), func(new * 100)))
+                    self.assertEqual(result.encode('utf-8', 'surrogatepass')
+                                     .decode('utf-8', 'surrogatepass'), result)
+
+    @support.nomemtest
+    def test_hash_utf8_cache_allocation_failure(self):
+        value = _testcapi.unicode_new(3, 0xd800)
+        before = value.__sizeof__()
+        # The UTF-8 str object is the only allocation of the cache.
+        with self.assertRaises(MemoryError):
+            _testcapi.call_with_nomemory(0, 1, hash, value)
+        self.assertEqual(value.__sizeof__(), before)
+        self.assertEqual(hash(value), hash('\ud800' * 3))
+        self.assertEqual(utf8_view(value), (b'\xed\xa0\x80' * 3, True))
+
+    @support.nomemtest
+    def test_intern_utf8_cache_allocation_failure(self):
+        value = _testcapi.unicode_new(3, 0x20ac)
+        result = _testcapi.call_with_nomemory(0, 1, sys.intern, value)
+        self.assertIs(result, value)
+        self.assertEqual(sys.intern(value), '\u20ac' * 3)
+
+    def test_legacy_fsr_equality(self):
+        for ch in (0xa1, 0x100, 0xd800, 0x10000):
+            with self.subTest(ch=ch):
+                legacy = _testcapi.unicode_new(3, ch)
+                compact = self.make_string(chr(ch) * 3)
+                self.assertEqual(_testcapi.unicode_storage(legacy)[0], 0)
+                self.assertEqual(legacy, compact)
+                self.assertEqual(hash(legacy), hash(compact))
+                self.assertEqual({legacy: 42}[compact], 42)
+                self.assertEqual(legacy + compact, compact + legacy)
 
 class CAPITest(unittest.TestCase):
 
@@ -185,8 +2485,11 @@ class CAPITest(unittest.TestCase):
 
     def test_writechar(self):
         """Test PyUnicode_WriteChar()"""
-        writechar = _testlimitedcapi.unicode_writechar
+        writechar = _testcapi.unicode_writechar
         self._test_writechar(writechar, check=True)
+        # The limited API cannot allocate a PyUnicode_New() buffer.
+        self.assertEqual(_testlimitedcapi.unicode_writechar('abc', 1, ord('x')),
+                         ('axc', 0))
 
         # A string with 2 references cannot be modified
         with self.assertRaisesRegex(SystemError, USED_STR_ERROR):
@@ -386,25 +2689,13 @@ class CAPITest(unittest.TestCase):
         self.assertRaises(ValueError, fromkindanddata, 1, NULL, PY_SSIZE_T_MIN)
         # CRASHES fromkindanddata(1, NULL, 1)
 
-        # Test invalid UCS-4 string. Create an invalid string in release mode,
-        # or raise SystemError in debug mode.
-        built_with_assert = support.built_with_c_assertions()
+        # Reject invalid UCS-4 in every build, including after valid input.
         for invalid_char in (INVALID_CHAR, MAX_INVALID_CHAR):
             with self.subTest(invalid_char=invalid_char):
-                # Test single character
                 ucs4_char = invalid_char.to_bytes(4, byteorder=sys.byteorder)
                 self.assertRaises(SystemError, fromkindanddata, 4, ucs4_char)
-
-                # Test multiple characters
-                s = 'valid'.encode(enc4) + ucs4_char
-                if support.Py_DEBUG:
-                    self.assertRaises(SystemError, fromkindanddata, 4, s)
-                elif not built_with_assert :
-                    result = fromkindanddata(4, s)
-                    assert_invalid_string(self, result)
-                else:
-                    # PyUnicode_FromKindAndData() fails with an assertion error
-                    pass
+                data = 'valid'.encode(enc4) + ucs4_char
+                self.assertRaises(SystemError, fromkindanddata, 4, data)
 
     def test_substring(self):
         """Test PyUnicode_Substring()"""
@@ -997,6 +3288,15 @@ class CAPITest(unittest.TestCase):
             b = s.encode(encoding, 'surrogatepass')
             self.assertEqual(fromwidechar(b), s)
             self.assertEqual(fromwidechar(b + b'\0'*SIZEOF_WCHAR_T, -1), s)
+
+        for s in ('a\0é日😀', '\ud800\udc00', '\ud800x\udcff'):
+            data = s.encode(encoding, 'surrogatepass')
+            self.assertEqual(fromwidechar(data),
+                             data.decode(encoding, 'surrogatepass'))
+        if SIZEOF_WCHAR_T == 4:
+            for value in (0x110000, 0xffffffff):
+                with self.assertRaises(ValueError):
+                    fromwidechar(value.to_bytes(4, sys.byteorder))
 
         self.assertEqual(fromwidechar('abc'.encode(encoding), 2), 'ab')
         if SIZEOF_WCHAR_T == 2:
@@ -1878,6 +4178,52 @@ class CAPITest(unittest.TestCase):
 
         # CRASHES unicode_kind(NULL)
 
+    def test_kind_of_parts(self):
+        """A string made of a part of another string is not wider than needed"""
+        unicode_kind = _testcapi.unicode_kind
+        operations = (
+            lambda text, wide: f'{wide}|{text}|'.split('|')[1],
+            lambda text, wide: f'{wide}{text}{wide}'[1:-1],
+            lambda text, wide: f'{text}{wide}'.replace(wide, ''),
+            lambda text, wide: f'{wide} {text}\u3000{wide}'.split()[1],
+            lambda text, wide: f'{wide} {text}\u3000{wide}'.rsplit()[1],
+            lambda text, wide: f'{wide}\n{text}\u2028{wide}'.splitlines()[1],
+            lambda text, wide: f'{wide}|{text}'.partition('|')[2],
+            lambda text, wide: f'{text}|{wide}'.rpartition('|')[0],
+            lambda text, wide: f'{wide}{text}{wide}'.strip(wide),
+            lambda text, wide: f'{wide}{text}'.removeprefix(wide),
+            lambda text, wide: f'{text}{wide}'.removesuffix(wide),
+        )
+        for ch, kind in (
+            ('\x80', PyUnicode_1BYTE_KIND), ('\xff', PyUnicode_1BYTE_KIND),
+            ('\u0100', PyUnicode_2BYTE_KIND), ('\ud7ff', PyUnicode_2BYTE_KIND),
+            ('\ud800', PyUnicode_2BYTE_KIND), ('\udfff', PyUnicode_2BYTE_KIND),
+            ('\uffff', PyUnicode_2BYTE_KIND),
+            ('\U00010000', PyUnicode_4BYTE_KIND),
+        ):
+            # The widest character of the part is its first one, its last
+            # one, or follows narrower characters.
+            for text in (ch + 'a' * 1, ch + 'a' * 20, ch + 'a' * 300,
+                         'a' * 300 + ch, '\x80' * 127 + 'a' + ch + 'a' * 300,
+                         '\xff' * 128 + ch, '\xff' * 300 + ch + '\x80',
+                         '\ud7ff' * 100 + ch, 'a' * 600 + ch + 'a'):
+                expected = kind
+                if '\ud7ff' in text:
+                    expected = max(kind, PyUnicode_2BYTE_KIND)
+                # The original string is as wide as the part, or wider.
+                for wide, operation in itertools.product(
+                        ('\xfe', '\ufffe', '\U0010fffe'), operations):
+                    part = operation(text, wide)
+                    with self.subTest(ch=ch, text=ascii(text[:8]),
+                                      length=len(text), wide=wide):
+                        self.assertEqual(part, text)
+                        self.assertEqual(len(part), len(text))
+                        self.assertEqual(unicode_kind(part), expected)
+                        if '\ud800' <= ch <= '\udfff':
+                            self.assertRaises(UnicodeEncodeError, part.encode)
+                        else:
+                            self.assertEqual(part.encode(), text.encode())
+
     def test_max_char_value(self):
         """Test PyUnicode_MAX_CHAR_VALUE()"""
         max_char_value = _testcapi.unicode_max_char_value
@@ -2009,19 +4355,108 @@ class CAPITest(unittest.TestCase):
             ascii: len=12, data=[^\n]*\n
             ascii: len=12, data=[^\n]*\n
             latin1 møøse\n
-            latin1: len=12, utf8=NULL \(0\), data=[^\n]*\n
+            latin1: len=12, utf8=[^\n]* \(14\), data=[^\n]*\n
             latin1: len=12, utf8=[^\n]* \(14\), data=[^\n]*\n
             UCS2 half‐a‐bee\n
-            UCS2: len=15, utf8=NULL \(0\), data=[^\n]*\n
+            UCS2: len=15, utf8=[^\n]* \(19\), data=[^\n]*\n
             UCS2: len=15, utf8=[^\n]* \(19\), data=[^\n]*\n
             UCS4 \N{RABBIT}\n
-            UCS4: len=6, utf8=NULL \(0\), data=[^\n]*\n
+            UCS4: len=6, utf8=[^\n]* \(9\), data=[^\n]*\n
             UCS4: len=6, utf8=[^\n]* \(9\), data=[^\n]*\n
             \Z
             """).strip().replace('\n', ''))
 
 
 class PyUnicodeWriterTest(unittest.TestCase):
+    def test_readonly_fsr(self):
+        text = '日é\0😀\udcff'
+        value = make_fsr(text)
+        writer = self.create_writer(0)
+        writer.write_str(value)
+        self.assertEqual(writer.storage(), (len(text), -1))
+        result = writer.finish()
+        self.assertEqual(result, value)
+        self.assertEqual(_testcapi.unicode_storage(result)[:4], (1, 1, 1, 0))
+        self.assertEqual(_testcapi.unicode_storage(value)[-1], 0)
+        for size in range(len(text) + 1):
+            writer = self.create_writer(0)
+            writer.write_str(value)
+            self.assertEqual(writer.finish_with_size(size), text[:size])
+        writer = self.create_writer(0)
+        writer.write_str(value)
+        writer.write_str(value)
+        writer.write_ascii(b'!', 1)
+        self.assertEqual(writer.finish(), text * 2 + '!')
+        # Formatting a number may request byte offsets in a readonly writer.
+        self.assertEqual('{}{:X}'.format(value, 0xab), text + 'AB')
+
+    @support.nomemtest
+    def test_readonly_fsr_allocation_failure(self):
+        text = '日é\0😀\udcff'
+        value = make_fsr(text)
+        failures = 0
+        for fail_at in range(8):
+            writer = self.create_writer(0)
+            writer.write_str(value)
+            expected = text + '!?'
+            try:
+                _testcapi.call_with_nomemory(fail_at, fail_at + 1,
+                                             writer.write_ascii, b'!', 1)
+            except MemoryError:
+                failures += 1
+                self.assertEqual(writer.storage(), (len(text), -1))
+                expected = text + '?'
+            writer.write_char(ord('?'))
+            self.assertEqual(writer.finish(), expected)
+        self.assertGreater(failures, 0)
+        writer = self.create_writer(0)
+        writer.write_str(value)
+        with self.assertRaises(MemoryError):
+            _testcapi.call_with_nomemory(0, 1, writer.finish)
+
+    def test_utf8_storage(self):
+        writer = self.create_writer(0)
+        text = '日😀\udcff\0'
+        writer.write_str(text)
+        self.assertEqual(writer.storage(), (4, 11))
+        writer.write_ascii(b'abc', 3)
+        writer.write_char(ord('é'))
+        writer.write_substring('x日本y', 1, 3)
+        expected = text + 'abcé日本'
+        self.assertEqual(writer.storage(),
+                         (len(expected), len(expected.encode('utf-8', 'surrogatepass'))))
+        self.assertEqual(writer.finish(), expected)
+
+    def test_utf8_integer_writes(self):
+        for number in (0, -12345, 2**2048, -(10**200)):
+            writer = self.create_writer(0)
+            writer.write_str('日\udcff:')
+            writer.write_str(number)
+            writer.write_ascii(b'/', 1)
+            writer.write_repr(number)
+            self.assertEqual(writer.storage(),
+                             (len(f'日\udcff:{number}/{number}'),
+                              len(f'日\udcff:{number}/{number}'.encode('utf-8', 'surrogatepass'))))
+            self.assertEqual(writer.finish(), f'日\udcff:{number}/{number}')
+
+    @support.nomemtest
+    def test_utf8_writer_allocation_failures(self):
+        value = '日😀\udcff' * 20
+        failures = 0
+        for fail_at in range(10):
+            writer = self.create_writer(0)
+            writer.write_str('é')
+            expected = 'é' + value + '!'
+            try:
+                _testcapi.call_with_nomemory(fail_at, fail_at + 1,
+                                             writer.write_str, value)
+            except MemoryError:
+                failures += 1
+                expected = 'é!'
+            writer.write_char(ord('!'))
+            self.assertEqual(writer.finish(), expected)
+        self.assertGreater(failures, 0)
+
     def create_writer(self, size):
         # Test PyUnicodeWriter_Create()
         return _testcapi.PyUnicodeWriter(size)
@@ -2314,39 +4749,26 @@ class PyUnicodeWriterTest(unittest.TestCase):
         writer.write_ucs4("pair\uD83D\uDC0D".encode(encoding, 'surrogatepass'))
         writer.write_char(ord("-"))
         writer.write_ucs4("null[\0]".encode(encoding), 7)
+        invalid = (b'\x00\x00\x11\x00' if sys.byteorder == 'little' else
+                   b'\x00\x11\x00\x00')
+        with self.assertRaises(ValueError):
+            writer.write_ucs4("invalid".encode(encoding) + invalid)
         writer.write_ucs4(NULL, 0)
         # CRASHES writer.write_ucs4(NULL, 1)
         self.assertEqual(writer.finish(),
                          "lone\udc80-pair\ud83d\udc0d-null[\x00]")
 
-        # Invalid UCS-4 characters. Create an invalid string in release mode,
-        # or raise SystemError in debug mode.
-        built_with_assert = support.built_with_c_assertions()
+        # UTF-8 storage cannot represent out-of-range UCS-4 code points.
+        # Reject them before writing anything, in debug and release builds.
         writer = self.create_writer(0)
+        writer.write_str('prefix')
         for invalid_char in (INVALID_CHAR, MAX_INVALID_CHAR):
             with self.subTest(invalid_char=invalid_char):
-                # Test single character
                 ucs4_char = invalid_char.to_bytes(4, byteorder=sys.byteorder)
-                if support.Py_DEBUG:
-                    self.assertRaises(SystemError, writer.write_ucs4, ucs4_char)
-                else:
-                    writer.write_ucs4(ucs4_char)
-
-                # Test multiple characters
-                s = 'valid'.encode(encoding) + ucs4_char
-                if support.Py_DEBUG:
-                    self.assertRaises(SystemError, writer.write_ucs4, s)
-                else:
-                    writer.write_ucs4(s)
-
-        if support.Py_DEBUG:
-            self.assertEqual(writer.finish(), '')
-        elif not built_with_assert:
-            result = writer.finish()
-            assert_invalid_string(self, result)
-        else:
-            # PyUnicodeWriter_Finish() fails with an assertion error
-            pass
+                self.assertRaises(ValueError, writer.write_ucs4, ucs4_char)
+                self.assertRaises(ValueError, writer.write_ucs4,
+                                  'valid'.encode(encoding) + ucs4_char)
+        self.assertEqual(writer.finish(), 'prefix')
 
         # Invalid size
         writer = self.create_writer(0)
@@ -2386,7 +4808,7 @@ class PyUnicodeWriterTest(unittest.TestCase):
                     writer = self.create_writer(size)
                     writer.write_char(ord(ch))
                     self.assertEqual(writer.get_buffer(),
-                                     (1, maxchar, True))
+                                     (len(ch.encode()), maxchar, True))
                     self.assertIs(writer.finish(), ch)
 
                     # PyUnicodeWriter_Finish() replaces the buffer with the
@@ -2395,7 +4817,7 @@ class PyUnicodeWriterTest(unittest.TestCase):
                     writer = self.create_writer(size)
                     writer.write_substring('xxx' + ch + 'y', 3, 4)
                     self.assertEqual(writer.get_buffer(),
-                                     (size or 1, maxchar, False))
+                                     (size or len(ch.encode()), maxchar, False))
                     self.assertIs(writer.finish(), ch)
 
     @unittest.skipUnless(support.Py_DEBUG, 'need debug build (Py_DEBUG)')
@@ -2542,6 +4964,58 @@ class PyUnicodeWriterTest(unittest.TestCase):
 # Test PyUnicodeWriter_Format()
 @unittest.skipIf(ctypes is None, 'need ctypes')
 class PyUnicodeWriterFormatTest(unittest.TestCase):
+    def test_readonly_utf8_append(self):
+        text = '日\udcff😀'.encode('utf-8', 'surrogatepass').decode('utf-8', 'surrogatepass')
+        writer = self.create_writer(0)
+        writer.set_overallocate(False)
+        writer.write_str(text)
+        self.assertIs(writer.finish(), text)
+        writer = self.create_writer(0)
+        writer.set_overallocate(False)
+        writer.write_str(text)
+        writer.write_str(123)
+        writer.write_str('abc')
+        self.assertEqual(writer.storage(), (9, 16))
+        self.assertEqual(writer.finish(), text + '123abc')
+
+    @support.nomemtest
+    def test_utf8_reserve_allocation_failure(self):
+        prepare_utf8 = ctypes.pythonapi._PyUnicodeWriter_PrepareUTF8
+        prepare_utf8.argtypes = (ctypes.c_void_p, ctypes.c_ssize_t)
+        prepare_utf8.restype = ctypes.c_int
+        for fail_at in range(16):
+            writer = self.create_writer(0)
+            writer.set_overallocate(False)
+            writer.write_str('日\udcff😀')
+            pointer = writer.get_pointer()
+            try:
+                _testcapi.call_with_nomemory(fail_at, fail_at + 1,
+                                             prepare_utf8, pointer, 100)
+            except (MemoryError, ctypes.ArgumentError):
+                # ctypes can wrap allocation failure in argument conversion.
+                pass
+            prepare_utf8(pointer, 100)
+            self.assertEqual(writer.storage(), (3, 10))
+            writer.write_str(123)
+            self.assertEqual(writer.finish(), '日\udcff😀123')
+
+    def test_utf8_numeric_format(self):
+        from ctypes import c_int, c_uint
+        writer = self.create_writer(0)
+        writer.write_str('日\udcff:')
+        self.writer_format(writer, b'%08d/%08x/%-6d',
+                           c_int(-123), c_uint(42), c_int(7))
+        self.assertEqual(writer.storage()[1] - writer.storage()[0], 4)
+        self.assertEqual(writer.finish(), '日\udcff:-0000123/0000002a/7     ')
+
+    def test_utf8_format_rollback(self):
+        writer = self.create_writer(0)
+        writer.write_str('日\udcff')
+        with self.assertRaises(ValueError):
+            self.writer_format(writer, b'%s\xff', '😀'.encode())
+        writer.write_str('é')
+        self.assertEqual(writer.finish(), '日\udcffé')
+
     def create_writer(self, size):
         return _testcapi.PyUnicodeWriter(size)
 

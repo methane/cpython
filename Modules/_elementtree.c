@@ -1239,17 +1239,15 @@ checkpath(PyObject* tag)
 
     if (PyUnicode_Check(tag)) {
         const Py_ssize_t len = PyUnicode_GET_LENGTH(tag);
-        const void *data = PyUnicode_DATA(tag);
-        int kind = PyUnicode_KIND(tag);
-        if (len >= 3 && PyUnicode_READ(kind, data, 0) == '{' && (
-                PyUnicode_READ(kind, data, 1) == '}' || (
-                PyUnicode_READ(kind, data, 1) == '*' &&
-                PyUnicode_READ(kind, data, 2) == '}'))) {
+        if (len >= 3 && PyUnicode_READ_CHAR(tag, 0) == '{' && (
+                PyUnicode_READ_CHAR(tag, 1) == '}' || (
+                PyUnicode_READ_CHAR(tag, 1) == '*' &&
+                PyUnicode_READ_CHAR(tag, 2) == '}'))) {
             /* wildcard: '{}tag' or '{*}tag' */
             return 1;
         }
         for (i = 0; i < len; i++) {
-            Py_UCS4 ch = PyUnicode_READ(kind, data, i);
+            Py_UCS4 ch = PyUnicode_READ_CHAR(tag, i);
             if (ch == '{')
                 check = 0;
             else if (ch == '}')

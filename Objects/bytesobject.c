@@ -2704,13 +2704,11 @@ _PyBytes_FromHex(PyObject *string, int use_bytearray)
         hexlen = PyUnicode_GET_LENGTH(string);
 
         if (!PyUnicode_IS_ASCII(string)) {
-            const void *data = PyUnicode_DATA(string);
-            int kind = PyUnicode_KIND(string);
             Py_ssize_t i;
 
             /* search for the first non-ASCII character */
             for (i = 0; i < hexlen; i++) {
-                if (PyUnicode_READ(kind, data, i) >= 128)
+                if (PyUnicode_READ_CHAR(string, i) >= 128)
                     break;
             }
             invalid_char = i;
@@ -4065,6 +4063,11 @@ byteswriter_finish_with_size(PyBytesWriter *writer, Py_ssize_t final_size)
     return result;
 
 error:
+#ifdef Py_DEBUG
+    /* Finish resets the trailing canary before resizing. On failure the
+       original allocation is still live; restore it before Discard checks. */
+    byteswriter_write_canary_byte(writer);
+#endif
     PyBytesWriter_Discard(writer);
     return NULL;
 }

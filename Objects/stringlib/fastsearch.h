@@ -40,11 +40,7 @@
 #define STRINGLIB_BLOOM(mask, ch)     \
     ((mask &  (1UL << ((ch) & (STRINGLIB_BLOOM_WIDTH -1)))))
 
-#ifdef STRINGLIB_FAST_MEMCHR
-#  define MEMCHR_CUT_OFF 15
-#else
-#  define MEMCHR_CUT_OFF 40
-#endif
+#define MEMCHR_CUT_OFF 15
 
 Py_LOCAL_INLINE(Py_ssize_t)
 STRINGLIB(find_char)(const STRINGLIB_CHAR* s, Py_ssize_t n, STRINGLIB_CHAR ch)
@@ -54,46 +50,10 @@ STRINGLIB(find_char)(const STRINGLIB_CHAR* s, Py_ssize_t n, STRINGLIB_CHAR ch)
     p = s;
     e = s + n;
     if (n > MEMCHR_CUT_OFF) {
-#ifdef STRINGLIB_FAST_MEMCHR
-        p = STRINGLIB_FAST_MEMCHR(s, ch, n);
+        p = memchr(s, ch, n);
         if (p != NULL)
             return (p - s);
         return -1;
-#else
-        /* use memchr if we can choose a needle without too many likely
-           false positives */
-        const STRINGLIB_CHAR *s1, *e1;
-        unsigned char needle = ch & 0xff;
-        /* If looking for a multiple of 256, we'd have too
-           many false positives looking for the '\0' byte in UCS2
-           and UCS4 representations. */
-        if (needle != 0) {
-            do {
-                const void *candidate = memchr(p, needle,
-                                               (e - p) * sizeof(STRINGLIB_CHAR));
-                if (candidate == NULL)
-                    return -1;
-                s1 = p;
-                p = (const STRINGLIB_CHAR *)
-                        _Py_ALIGN_DOWN(candidate, sizeof(STRINGLIB_CHAR));
-                if (*p == ch)
-                    return (p - s);
-                /* False positive */
-                p++;
-                if (p - s1 > MEMCHR_CUT_OFF)
-                    continue;
-                if (e - p <= MEMCHR_CUT_OFF)
-                    break;
-                e1 = p + MEMCHR_CUT_OFF;
-                while (p != e1) {
-                    if (*p == ch)
-                        return (p - s);
-                    p++;
-                }
-            }
-            while (e - p > MEMCHR_CUT_OFF);
-        }
-#endif
     }
     while (p < e) {
         if (*p == ch)
@@ -105,11 +65,7 @@ STRINGLIB(find_char)(const STRINGLIB_CHAR* s, Py_ssize_t n, STRINGLIB_CHAR ch)
 
 #undef MEMCHR_CUT_OFF
 
-#if STRINGLIB_SIZEOF_CHAR == 1
-#  define MEMRCHR_CUT_OFF 15
-#else
-#  define MEMRCHR_CUT_OFF 40
-#endif
+#define MEMRCHR_CUT_OFF 15
 
 
 Py_LOCAL_INLINE(Py_ssize_t)
@@ -119,52 +75,13 @@ STRINGLIB(rfind_char)(const STRINGLIB_CHAR* s, Py_ssize_t n, STRINGLIB_CHAR ch)
 #ifdef HAVE_MEMRCHR
     /* memrchr() is a GNU extension, available since glibc 2.1.91.  it
        doesn't seem as optimized as memchr(), but is still quite
-       faster than our hand-written loop below. There is no wmemrchr
-       for 4-byte chars. */
+       faster than our hand-written loop below. */
 
     if (n > MEMRCHR_CUT_OFF) {
-#if STRINGLIB_SIZEOF_CHAR == 1
         p = memrchr(s, ch, n);
         if (p != NULL)
             return (p - s);
         return -1;
-#else
-        /* use memrchr if we can choose a needle without too many likely
-           false positives */
-        const STRINGLIB_CHAR *s1;
-        Py_ssize_t n1;
-        unsigned char needle = ch & 0xff;
-        /* If looking for a multiple of 256, we'd have too
-           many false positives looking for the '\0' byte in UCS2
-           and UCS4 representations. */
-        if (needle != 0) {
-            do {
-                void *candidate = memrchr(s, needle,
-                                          n * sizeof(STRINGLIB_CHAR));
-                if (candidate == NULL)
-                    return -1;
-                n1 = n;
-                p = (const STRINGLIB_CHAR *)
-                        _Py_ALIGN_DOWN(candidate, sizeof(STRINGLIB_CHAR));
-                n = p - s;
-                if (*p == ch)
-                    return n;
-                /* False positive */
-                if (n1 - n > MEMRCHR_CUT_OFF)
-                    continue;
-                if (n <= MEMRCHR_CUT_OFF)
-                    break;
-                s1 = p - MEMRCHR_CUT_OFF;
-                while (p > s1) {
-                    p--;
-                    if (*p == ch)
-                        return (p - s);
-                }
-                n = p - s;
-            }
-            while (n > MEMRCHR_CUT_OFF);
-        }
-#endif
     }
 #endif  /* HAVE_MEMRCHR */
     p = s + n;
@@ -179,7 +96,7 @@ STRINGLIB(rfind_char)(const STRINGLIB_CHAR* s, Py_ssize_t n, STRINGLIB_CHAR ch)
 #undef MEMRCHR_CUT_OFF
 
 /* Change to a 1 to see logging comments walk through the algorithm. */
-#if 0 && STRINGLIB_SIZEOF_CHAR == 1
+#if 0
 # define LOG(...) printf(__VA_ARGS__)
 # define LOG_STRING(s, n) printf("\"%.*s\"", (int)(n), s)
 # define LOG_LINEUP() do {                                         \
@@ -333,7 +250,7 @@ STRINGLIB(_preprocess)(const STRINGLIB_CHAR *needle, Py_ssize_t len_needle,
     assert(p->period + p->cut <= len_needle);
     p->is_periodic = (0 == memcmp(needle,
                                   needle + p->period,
-                                  p->cut * STRINGLIB_SIZEOF_CHAR));
+                                  p->cut));
     if (p->is_periodic) {
         assert(p->cut <= len_needle/2);
         assert(p->cut < p->period);

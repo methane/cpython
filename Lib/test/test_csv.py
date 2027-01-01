@@ -2132,6 +2132,24 @@ class TestUnicode(unittest.TestCase):
             fileobj.seek(0)
             self.assertEqual(fileobj.read(), expected)
 
+    def test_roundtrip_all_widths(self):
+        # Characters encoded as 1 to 4 bytes in UTF-8 and a lone surrogate,
+        # as data and as special characters.
+        chars = ["a", "\xe9", "\u20ac", "\U0001f600", "\udc80"]
+        row = [x + y for x in chars for y in chars] + ["".join(chars) * 3, ""]
+        for special in ",", "\xe9", "\u20ac", "\U0001f600":
+            with self.subTest(special=special):
+                sio = StringIO()
+                writer = csv.writer(sio, delimiter=special,
+                                    quotechar="\u20ac" if special == "," else '"')
+                writer.writerow(row)
+                writer.writerow(row[::-1])
+                self.assertEqual(sio.getvalue().count("\r\n"), 2)
+                reader = csv.reader(sio.getvalue().splitlines(True),
+                                    delimiter=special,
+                                    quotechar="\u20ac" if special == "," else '"')
+                self.assertEqual(list(reader), [row, row[::-1]])
+
 class KeyOrderingTest(unittest.TestCase):
 
     def test_ordering_for_the_dict_reader_and_writer(self):

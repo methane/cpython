@@ -1,12 +1,15 @@
 from test import support
+from test.support import import_helper
 from test.support import (gc_collect, bigmemtest, _2G,
                           cpython_only, captured_stdout,
                           check_disallow_instantiation, linked_to_musl,
                           SHORT_TIMEOUT, Stopwatch, requires_resource)
+from test.support.script_helper import assert_python_ok
 import locale
 import re
 import string
 import sys
+import textwrap
 import unittest
 import warnings
 import weakref
@@ -1924,6 +1927,27 @@ class ReTests(unittest.TestCase):
             self.assertEqual(re.match(r'((.%s):)?z'%op, 'a:z').groups(),
                              ('a:', 'a'))
 
+    def test_literal_frequent_utf8_bytes(self):
+        # The last bytes of the UTF-8 encoded literal are frequent in the
+        # string: U+3041 is e3 81 81, U+3042 is e3 81 82, U+3081 is e3 82 81,
+        # U+0101 is c4 81 and U+0441 is d1 81.
+        for lit in '\u3041', '\u0101', '\u3081\u3041', 'a\u3041':
+            for fill in '\u3042', '\u3081', '\u0441', 'a\u3081':
+                for n in [*range(40), 64, 100, 250, 1000]:
+                    s = fill * n
+                    t = s + lit + s + lit + s
+                    with self.subTest(lit=lit, fill=fill, n=n):
+                        self.assertIsNone(re.search(lit, s))
+                        self.assertIsNone(re.search(lit + '+', s))
+                        self.assertIsNone(re.match('(?s).*' + lit, s))
+                        self.assertEqual(re.search(lit, t).start(), len(s))
+                        self.assertEqual(re.search(lit + r'\Z', t + lit).start(),
+                                         len(t))
+                        self.assertEqual(re.match('(?s).*' + lit, t).end(),
+                                         len(t) - len(s))
+                        self.assertIsNone(re.match('(?s).*' + lit + 'x', t))
+                        self.assertEqual(re.findall(lit, t), [lit, lit])
+
     def test_bug_725106(self):
         # capturing groups in alternatives in repeats
         self.assertEqual(re.match('^((a)|b)*', 'abc').groups(),
@@ -2322,6 +2346,63 @@ class ReTests(unittest.TestCase):
         self.assertTrue(re.search("123.*-", '123\u20ac-'))
         self.assertTrue(re.search("123.*-", '123\U0010ffff-'))
         self.assertTrue(re.search("123.*-", '123\xe9\u20ac\U0010ffff-'))
+
+    def test_non_ascii_characters_of_all_sizes(self):
+        # Characters of 1 to 4 UTF-8 bytes at the limits of each size,
+        # and lone surrogates.
+        chars = ['\x7f', '\x80', '\xe9', '\u07ff', '\u0800', '\u3042',
+                 '\ud7ff', '\ud800', '\udfff', '\ue000', '\uffff',
+                 '\U00010000', '\U00020000', '\U0010ffff']
+        s = ''.join(chars)
+        for i, c in enumerate(chars):
+            with self.subTest(c=c):
+                self.assertEqual(re.search(re.escape(c), s).span(), (i, i+1))
+                self.assertEqual(re.search('[%s]' % c, s).span(), (i, i+1))
+                self.assertEqual(re.fullmatch('[%s-%s]+' % (c, c), c*3).span(),
+                                 (0, 3))
+                self.assertEqual(re.match('[^%s]*' % c, s).span(), (0, i))
+                self.assertEqual(bool(re.fullmatch(r'\w', c)), c.isalnum())
+                self.assertEqual(bool(re.compile(r'\w').match('x' + c, 1)),
+                                 c.isalnum())
+                self.assertEqual(bool(re.search(r'\b', '\u3002' + c + ' ')),
+                                 c.isalnum())
+                self.assertEqual(bool(re.search(r'.\B.', c + '\u3042')),
+                                 c.isalnum())
+        self.assertTrue(re.fullmatch('(?i)\xe9\u0436\u1e9e\U00010428',
+                                     '\xc9\u0416\xdf\U00010400'))
+        word = [False] + [c.isalnum() for c in s] + [False]
+        boundaries = [i for i in range(len(s) + 1) if word[i] != word[i+1]]
+        self.assertEqual(boundaries, [2, 3, 4, 6, 11, 13])
+        self.assertEqual([m.start() for m in re.finditer(r'\b', s)],
+                         boundaries)
+        self.assertEqual([m.start() for m in re.finditer(r'\B', s)],
+                         [i for i in range(len(s) + 1) if i not in boundaries])
+
+    def test_one_character_repeat_non_ascii(self):
+        # The delimiters share bytes of their UTF-8 form with other
+        # characters of the string.
+        s = ('a\xe9\u3042\u2002\x82\x80 \U0001f642\U0003f642\n'
+             '\u8002\u3002"\u3041\u0102\xe3\u3002\U0001f600')
+        for c in '\u3002', '\U0001f600', '\xe3', '\u0102', '"', '\ud83d':
+            with self.subTest(c=c):
+                head = s.partition(c)[0]
+                self.assertEqual(re.match('[^%s]*' % c, s).group(), head)
+                self.assertEqual(re.match('(?s).*?(?=%s|\\z)' % c, s).group(),
+                                 head)
+                self.assertEqual(re.findall('[^%s]+' % c, s),
+                                 [x for x in s.split(c) if x])
+                for n in range(len(s) + 2):
+                    self.assertEqual(
+                        re.match('[^%s]{0,%d}' % (c, n), s).group(), head[:n])
+                    self.assertEqual(
+                        bool(re.match('[^%s]{%d}' % (c, n), s)),
+                        n <= len(head))
+        line = s.partition('\n')[0]
+        for n in range(len(s) + 2):
+            self.assertEqual(re.match('.{0,%d}' % n, s).group(), line[:n])
+            self.assertEqual(re.match('.{0,%d}+' % n, s).group(), line[:n])
+            self.assertEqual(bool(re.match('.{%d}' % n, s)), n <= len(line))
+            self.assertEqual(re.match('(?s).{0,%d}' % n, s).group(), s[:n])
 
     def test_compile(self):
         # Test return value when given string and pattern as parameter
@@ -3480,6 +3561,419 @@ class ExternalTests(unittest.TestCase):
                 with self.subTest('unicode-sensitive match'):
                     obj = re.compile(pattern, re.UNICODE)
                     self.assertTrue(obj.search(s))
+
+
+# One character of each UTF-8 length and a lone surrogate: 5 characters,
+# 13 bytes.
+MIX = 'a\xe9\u65e5\U0001d11e\udc80'
+
+
+class UTF8Tests(unittest.TestCase):
+    # A non-ASCII str is matched in its UTF-8 representation, in which
+    # a character is 1 to 4 bytes.  Positions are indexes of characters.
+
+    def test_positions(self):
+        s = MIX * 30 + 'x' + MIX
+        m = re.compile('(x)|(y)').search(s, 7, 10**9)
+        self.assertEqual((m.pos, m.endpos, m.lastindex), (7, 156, 1))
+        self.assertEqual(m.regs, ((150, 151), (150, 151), (-1, -1)))
+        self.assertEqual((m.span(), m.start(1), m.end(1)),
+                         ((150, 151), 150, 151))
+        self.assertEqual((m.span(2), m.start(2), m.end(2)), ((-1, -1), -1, -1))
+        self.assertEqual(repr(m),
+                         "<re.Match object; span=(150, 151), match='x'>")
+        self.assertIs(m.string, s)
+        p = re.compile('\u65e5(.)')
+        for pos in (-5, 0, 1, 2, 3, 63, 64, 65, 127, 128, 147, 148, 153):
+            with self.subTest(pos=pos):
+                m = p.search(s, pos)
+                start = s.index('\u65e5', max(pos, 0))
+                self.assertEqual((m.span(), m[1]),
+                                 ((start, start + 2), '\U0001d11e'))
+        self.assertIsNone(p.search(s, 154))
+        self.assertIsNone(p.search(s, 0, 3))        # endpos cuts the match
+        self.assertEqual(p.search(s, 0, 4).span(), (2, 4))
+        self.assertIsNone(p.search(s, 5, 2))        # pos > endpos
+        self.assertEqual(p.fullmatch(s, 2, 4).span(), (2, 4))
+        self.assertIsNone(p.fullmatch(s, 2, 5))
+        self.assertEqual(re.compile('').search(s, 300).span(), (156, 156))
+        self.assertEqual(re.compile('$').search(s, 0, 7).span(), (7, 7))
+        # a group which ends before pos
+        m = re.compile('(?<=(\u65e5))(.)').match(s, 154)
+        self.assertEqual(m.regs, ((154, 155), (153, 154), (154, 155)))
+        self.assertEqual(m.groups(), ('\u65e5', '\U0001d11e'))
+
+    def test_methods(self):
+        b2, b3, b4, sur = MIX[1:]
+        s = b3 + ',' + b4 + b2 + ',,' + sur
+        self.assertEqual(re.findall('[^,]*', s),
+                         [b3, '', b4 + b2, '', '', sur, ''])
+        self.assertEqual(re.findall('([^,])([^,]?)', s),
+                         [(b3, ''), (b4, b2), (sur, '')])
+        self.assertEqual([m.span() for m in re.finditer('[^,]+|$', s)],
+                         [(0, 1), (2, 4), (6, 7), (7, 7)])
+        self.assertEqual(re.split(',', s), [b3, b4 + b2, '', sur])
+        self.assertEqual(re.split('(,)', s, maxsplit=1),
+                         [b3, ',', b4 + b2 + ',,' + sur])
+        self.assertEqual(re.split('', b3 + b4), ['', b3, b4, ''])
+        self.assertEqual(re.sub(',', b4, s), b3 + b4 * 2 + b2 + b4 * 2 + sur)
+        self.assertEqual(re.sub('x*', '-', b3 + 'x' + b4),
+                         '-' + b3 + '--' + b4 + '-')
+        self.assertEqual(re.sub('(.)(,)', r'\2\1', s),
+                         ',' + b3 + b4 + ',' + b2 + ',' + sur)
+        self.assertEqual(re.sub('[^,]', lambda m: str(m.start()), s),
+                         '0,23,,6')
+        # the template has more bytes than characters before the backslash
+        self.assertEqual(re.subn(b2, b3 * 9 + r'\n', s),
+                         (b3 + ',' + b4 + b3 * 9 + '\n,,' + sur, 1))
+        self.assertEqual(re.match('(.)(.)', b4 + b2).expand(r'\2\1'), b2 + b4)
+        sc = re.compile('[^,]+|,').scanner(s, 1, 6)
+        self.assertEqual([sc.match().span() for i in range(4)],
+                         [(1, 2), (2, 4), (4, 5), (5, 6)])
+        self.assertIsNone(sc.match())
+
+    @cpython_only
+    def test_literal_not_a_code_point(self):
+        # Code which was not created by the compiler can contain literals
+        # which are not code points.  They match nothing.
+        import _sre
+        b4 = MIX[3]
+        for pattern in 'Q', 'Qz', '.*Q':
+            with self.subTest(pattern=pattern):
+                p = re._parser.parse(pattern)
+                code = [0x1000000 + ord(b4) if c == ord('Q') else c
+                        for c in re._compiler._code(p, 0)]
+                p = _sre.compile(pattern, p.state.flags, code, 0, {}, (None,))
+                self.assertIsNone(p.search('xa' + b4 + 'za'))
+
+    @cpython_only
+    def test_lookbehind_in_repeat_one(self):
+        # Only possible in code which was not created by the compiler.
+        # The lookbehind fails if there are not enough characters before
+        # the current position.
+        import _sre
+        from re._constants import (REPEAT_ONE, MAXREPEAT, ASSERT, LITERAL,
+                                   ANY, SUCCESS)
+        code = [REPEAT_ONE, 11, 0, MAXREPEAT,
+                ASSERT, 5, 2, LITERAL, ord('a'), SUCCESS, ANY, SUCCESS,
+                SUCCESS]
+        for s in 'abcab', '\xe9bcab', b'abcab':
+            with self.subTest(string=s):
+                flags = re.U if isinstance(s, str) else 0
+                p = _sre.compile(s[:0], flags, code, 0, {}, (None,))
+                self.assertEqual(p.match(s).span(), (0, 0))
+
+    @cpython_only
+    def test_info_minimum_width(self):
+        # Only possible in code which was not created by the compiler: the
+        # minimum width in INFO, a number of characters, is larger than the
+        # width of the pattern.
+        import _sre
+        from re._constants import INFO, LITERAL, SUCCESS
+        b = ord('b')
+        for info, nomatch, text, span in (
+            ([INFO, 8, 3, 9, 1, 1, 1, b, 0],            # literal prefix
+             '\xe9\xe9\u0100\xffb', '\xe9' * 8 + 'b', (8, 9)),
+            ([INFO, 6, 1, 3, 1, 0, 0],                  # empty prefix
+             '\xe9\xe9\xe9\xe9b', '\xe9\xe9b\xe9\xe9', (2, 3)),
+        ):
+            with self.subTest(info=info):
+                p = _sre.compile('b', re.U, info + [LITERAL, b, SUCCESS],
+                                 0, {}, (None,))
+                self.assertIsNone(p.search(nomatch))
+                self.assertEqual(p.search(text).span(), span)
+
+
+# ASCII characters with the properties of the characters which they replace,
+# see to_ascii().  Letters used as the bounds of a range in the tests are left
+# out.
+ASCII_LETTERS = 'jkmnopqrtuvw'
+ASCII_DIGITS = '9876543'
+ASCII_SPACES = '\x1c\x1d\x1e\x1f'
+ASCII_OTHERS = '\1\2\3\4\5\6\7\x0e\x0f\x10\x11\x12\x13\x14'
+
+def to_ascii(chars, flag_a=False):
+    """Return a table for str.translate() which replaces each non-ASCII
+    character of chars with a different ASCII character which is not in chars.
+    Both are letters (of the same case), digits, spaces or none of these.
+    With the ASCII flag every non-ASCII character is none of these.
+    """
+    used = chars.lower()
+    letters, digits, spaces, others = (
+        (c for c in pool if c not in used)
+        for pool in (ASCII_LETTERS, ASCII_DIGITS, ASCII_SPACES, ASCII_OTHERS))
+    table = {}
+    for c in sorted(set(chars)):
+        if c.isascii() or ord(c) in table:
+            continue
+        if flag_a or not (c.isalnum() or c.isspace()):
+            table[ord(c)] = next(others)
+        elif c.isspace():
+            table[ord(c)] = next(spaces)
+        elif c.isdecimal():
+            table[ord(c)] = next(digits)
+        else:
+            new = next(letters)
+            table[ord(c.lower())] = new
+            if c.lower() != c.upper():
+                table[ord(c.upper())] = new.upper()
+    return table
+
+
+@cpython_only
+class UTF8EngineTests(unittest.TestCase):
+    # Every non-ASCII str is matched by the UTF-8 engine: a str, an instance
+    # of a subclass of str, and a legacy string which only has the fixed-width
+    # representation (FSR).  An ASCII str is matched by the UCS1 engine.  The
+    # results must be the same as for a pattern and a string in which the
+    # non-ASCII characters are replaced with equivalent ASCII characters.
+
+    @classmethod
+    def setUpClass(cls):
+        cls.capi = import_helper.import_module('_testcapi')
+
+    def legacy(self, text, like=None):
+        # like: a string of the same length which has the wanted kind
+        n = len(text)
+        s = self.capi.unicode_copycharacters(like or text, 0, text, 0, n)[0]
+        self.assertEqual(self.capi.unicode_storage(s)[0], 0)  # no UTF-8
+        return s
+
+    def results(self, p, s):
+        def info(m):
+            if m is not None:
+                self.assertIs(m.string, s)
+                self.assertEqual(repr(m), '<re.Match object; span=%r, '
+                                          'match=%.50r>' % (m.span(), m[0]))
+                return (m.regs, m.pos, m.endpos, m.lastindex, m.groups(),
+                        sys.getsizeof(m),
+                        [(m.span(i), m.start(i), m.end(i), m[i])
+                         for i in range(p.groups + 1)])
+        n = len(s)
+        out = [p.split(s), p.split(s, 2), p.subn(r'[\g<0>]', s),
+               p.sub('', s, 2), p.sub(lambda m: '%d:%d' % m.span(), s)]
+        for args in (), (2, n - 3), (n - 6, n - 1), (n,), (5, 2):
+            out += [info(f(s, *args))
+                    for f in (p.search, p.match, p.fullmatch)]
+            out.append([info(m) for m in p.finditer(s, *args)])
+            out.append(p.findall(s, *args))
+            sc = p.scanner(s, *args)
+            out.append([info(sc.search()), info(sc.match()),
+                        info(sc.search())])
+        return out
+
+    def check(self, pattern, text, same_as=None):
+        # same_as: an equivalent pattern for the characters of text, if
+        # the translation of pattern is not equivalent (ranges).
+        table = to_ascii(pattern + text, '(?a' in pattern)
+        def translate(x):
+            if isinstance(x, str):
+                return x.translate(table)
+            if isinstance(x, (list, tuple)):
+                return type(x)(map(translate, x))
+            return x
+        ascii_text = translate(text)
+        self.assertTrue(ascii_text.isascii())
+        expected = self.results(re.compile(translate(same_as or pattern)),
+                                ascii_text)
+        p = re.compile(pattern)
+        for s in text, S(text), self.legacy(text):
+            msg = (pattern, text, type(s), self.capi.unicode_storage(s)[0])
+            for got, exp in zip(self.results(p, s), expected, strict=True):
+                self.assertEqual(translate(got), exp, msg)
+            self.assertEqual(self.capi.unicode_cache_state(s) & 1, 0, msg)
+
+    def test_methods(self):
+        texts = ('caf\xe9 \xab na\xefve \xbb 12 \xc9T\xc9, \xff\x80! ' * 3,
+                 '\u65e5\u672c\u8a9e\u3002caf\xe9 12 \u3041, \udc80x! ' * 3,
+                 MIX * 2 + ' 12 \U0001f600' + MIX + '!',
+                 '\xa0\xb2\u0663\u3000 1\U0001d7da_\U0001d7da\u2003a')
+        for pattern in (r'\w+', r'\d+|\s', r'[^ ,]+', r'(\w)(\w)?(\d)?', '',
+                        r'\b', r'\B', r'(?<=\w)\W', r'(?s)(?<=(.))(.)',
+                        r'(\W)\1?', r'(?i)(\w)\1', '(?i)\xe9t\xe9',
+                        '(?i)[^a]', '(?ai)[^a]', '(?ai)[^ab]', '(?ai)A', '$',
+                        '(?m)^.', r'\Z', '[^!]*+!', r'(?:x|\w{3})',
+                        r'(?a)\w+', r'(?a)\b', r'(?a)\W(\s|\d)'):
+            for text in texts:
+                self.check(pattern, text)
+
+    def test_characters(self):
+        # The first and the last character of each UTF-8 length.  `low`
+        # has the same first bytes as c, and `friend` the same last byte.
+        for c in ('\x80\xe9\u07ff\u0800\u3082\uffff'
+                  '\U00010000\U00020000\U0010ffff\udc80'):
+            low, friend = chr(ord(c) - 1), chr(ord(c) ^ 0x40)
+            text = (low + 'a' + c + friend + c * 3 + 'b' + low + c + 'z'
+                    + friend)
+            for pattern in ('C', 'Cz', 'CC(?=b)', 'C(C)(.)', '[Cq]+', '[Cq]z',
+                            'aC*', 'C{2,}?', '[^C]*', '[^C]+z', '(?s).*C',
+                            '(?s).*?Cb', '(?:C|q)z', '(?<=C)z', '(?<!C)z',
+                            r'\b', r'\B.', r'(.)\1', '(?i)C+Z', '(?i)[^C]+'):
+                self.check(pattern.replace('C', c), text)
+            # every byte of c occurs many times before and after c
+            text = ((friend * 9 + low * 30) * 2 + c + 'z' + low * 30
+                    + friend * 12)
+            runs = ''.join((friend * n + c) * 2 + 'z' for n in range(6, 10))
+            for pattern in ('C', 'Cz', '(?s).*C', '(?s).+Cz', '[^!?]{2,}Cz',
+                            '[^!?]{2,}[C!]z'):
+                self.check(pattern.replace('C', c), text)
+                self.check(pattern.replace('C', c), runs)
+
+    def test_repeats(self):
+        # The limits of a repeat are numbers of characters.
+        b2, b3, b4, sur = MIX[1:]
+        texts = (b3 * 2 + '\n' * 6, b3 * 4 + 'z', MIX * 3)
+        for item in (b3, '[%s%s]' % (b3, b4), '\n', '.', '(?s:.)',
+                     '(?i:[%sa])' % b3):
+            for repeat in ('{3}', '{3,}', '{3,}?', '{3,}+', '{2,4}?z',
+                           '{1,3}z', '{3,}(?<=^.)', '{0,2}', '{0,11}',
+                           '{1,9}+' + b2, '*' + b4, '+?' + sur):
+                for text in texts:
+                    self.check(item + repeat, text)
+
+    def test_distances(self):
+        # Large limits of repeats, widths of lookbehinds and minimum
+        # lengths are numbers of characters too.
+        text = 'abcdefghi' + MIX * 16
+        for n in (7, 8, 9, 10, 20, 64, 70):
+            for pattern in ('(?s).{%d}', '(?s).{%d}a', '(?s)(?<=(.).{%d})',
+                            r'(?s)\Z(?<=(.).{%d})', '(?s)(?<!.{%d})a',
+                            '(?s).*(?<=a.{%d})', r'(?:x|[^b]{%d})',
+                            '(?s).{0,%d}'):
+                self.check(pattern % n, text)
+            self.check('(?s).{%d}' % n, text[:n])
+        for pattern in ('(?s)(.{9})(.{12})', '(?s)(?<=(.).{8})(?<=(.).{11})',
+                        '(?s)(?<=(.).{11})(?<=(.).{8})'):
+            self.check(pattern, text)
+
+    def test_search(self):
+        b2, b3, b4, sur = MIX[1:]
+        # a literal prefix which is longer than the buffer of the search
+        text = (b3 + b2 + 'ab') * 8 + b3 * 10 + b4 + 'abq'
+        for pattern in (b3 * 10 + b4 + 'ab', b2 + 'ab' + b3 * 10 + b4 + '.',
+                        b3 + b2 + '(a)(.)'):
+            self.check(pattern, text)
+        # every byte of the prefix has false positives, and the prefix occurs
+        # one character after one of them
+        low, friend = chr(ord(b3) - 1), chr(ord(b3) ^ 0x40)
+        for n in range(2, 12):
+            self.check('aa' + b3, friend * 12 + low * 24 + 'a' * n + b3)
+        # a set of characters at the start of the pattern
+        text = b2 + b3 + 'xa' + b2 + 'x\xe0y' + b4 + b3 + 'y\x80yz'
+        for pattern in ('[\xe0\xe2\xe9]x', '[\x80z]y',
+                        '[%s%s]x' % (b2, b3), '(?:[%sa]x|[%sb]y)' % (b2, b3),
+                        '[^a]x', r'[\W%s]x' % b2, '[x-z]z', '[xz]a',
+                        '[ac-ex-z]z'):
+            self.check(pattern, text)
+        for pattern, same_as in (
+            ('[b-\xe9]x', '[xyz\x80\xe0\xe9]x'),
+            ('[^b-\xe9]x', '[^xyz\x80\xe0\xe9]x'),
+            ('[\x81-\u65e5]+', '[\xe0\xe9\u65e5]+'),
+            ('[\u65e6-\U0010ffff]', b4),
+            # enough characters for a big charset
+            ('[b\u0100\u0203\u65e4\u65e5\u8000]x', b3 + 'x'),
+        ):
+            self.check(pattern, text, same_as)
+
+    def test_legacy_string(self):
+        # The UTF-8 form of a legacy string is created once, by the first
+        # match, and has its own position index.
+        getsizeof = sys.getsizeof
+        text = MIX * 200
+        s = self.legacy(text)
+        p = re.compile('(?s)\u65e5(.)')
+        size = getsizeof(s)
+        self.assertEqual(p.search(s).span(), (2, 4))
+        self.assertEqual(getsizeof(s), size + getsizeof(text))
+        for pos in range(300, 700, 7):
+            start = (pos + 2) // 5 * 5 + 2
+            for m in (p.search(s, pos), p.match(s, start),
+                      p.fullmatch(s, start, start + 2)):
+                self.assertEqual((m.span(), m.start(1), m[1]),
+                                 ((start, start + 2), start + 1, MIX[3]))
+            self.assertIsNone(p.search(s, pos, start + 1))
+        self.assertEqual(self.capi.unicode_cache_state(text), 0)
+        p.search(text, 500)
+        self.assertEqual(self.capi.unicode_cache_state(text), 2)
+        size += getsizeof(text)
+        self.assertEqual(getsizeof(s), size)
+        self.assertEqual(hash(s), hash(text))
+        with self.assertRaises(UnicodeEncodeError):
+            self.capi.unicode_asutf8(s, 0)
+        self.assertEqual(getsizeof(s), size)
+        self.assertEqual(s, text)
+
+    def test_legacy_whole_match(self):
+        for text, like in (
+            ('\xe9x', None), ('\u65e5x', None), (MIX, None), ('\udc80', None),
+            # The kind is larger than needed.
+            ('abc', '\xe9' * 3), ('abc', '\u65e5' * 3), ('abc', MIX[3] * 3),
+            ('ab\xe9', MIX[3] * 3),
+        ):
+            with self.subTest(text=text, like=like):
+                s = self.legacy(text, like)
+                size = sys.getsizeof(s)
+                m = re.fullmatch('(?s)((.).*)', s)
+                self.assertIs(m.string, s)
+                self.assertIs(m[0], s)
+                self.assertIs(m[1], s)
+                self.assertEqual(m[2], text[0])
+                self.assertEqual(m.regs, ((0, len(s)), (0, len(s)), (0, 1)))
+                self.assertIsNone(re.search('q|\xff', s))
+                encoded = text.encode('utf-8', 'surrogatepass')
+                size += sys.getsizeof('\u0100') - 2 + len(encoded)
+                self.assertEqual(sys.getsizeof(s), size)
+                if text.isprintable():
+                    self.assertEqual(
+                        self.capi.unicode_asutf8(s, len(encoded) + 1),
+                        encoded + b'\0')
+                self.assertEqual(hash(s), hash(text))
+                self.assertEqual(sys.getsizeof(s), size)
+
+    def test_legacy_arguments(self):
+        b2, b3, b4, sur = MIX[1:]
+        legacy = self.legacy
+        s = legacy(b3 + ',' + b4 + b2 + ',' + sur)
+        p = re.compile(legacy('(' + b4 + ')?(' + b2 + '),'))
+        self.assertEqual(p.split(s), [b3 + ',', b4, b2, sur])
+        for template, expected in (
+            (b3 + sur, b3 + sur),
+            (b4 * 3 + r'\2-\1', b4 * 3 + b2 + '-' + b4),
+            (r'\g<1>' + b2, b4 + b2),
+        ):
+            with self.subTest(template=template):
+                template = legacy(template)
+                self.assertEqual(p.sub(template, s),
+                                 b3 + ',' + expected + sur)
+                self.assertEqual(p.search(s).expand(template), expected)
+        # no backslash, and ASCII content
+        self.assertEqual(p.sub(legacy('--', b3 * 2), s), b3 + ',--' + sur)
+        self.assertEqual(re.sub(legacy('b', b2), legacy('x', b4),
+                                legacy('abc', b3 * 3)), 'axc')
+
+    def test_legacy_memory_error(self):
+        assert_python_ok('-c', textwrap.dedent(r"""
+            import re, sys, _testcapi
+            text = '\u65e5\udc80' * 500
+            s = _testcapi.unicode_copycharacters(text, 0, text, 0, 1000)[0]
+            size = sys.getsizeof(s)
+            search = re.compile('q').search
+            def call(start, stop, *args):
+                try:
+                    _testcapi.set_nomemory(start, stop)
+                    return search(*args)
+                except MemoryError:
+                    return MemoryError
+                finally:
+                    _testcapi.remove_mem_hooks()
+            assert call(0, 1, s) is MemoryError
+            assert sys.getsizeof(s) == size
+            assert search(s, 500) is None
+            assert sys.getsizeof(s) > size
+            # Nothing is allocated anymore.
+            assert call(0, 0, s, 500) is None
+            assert call(0, 0, s, 400, 600) is None
+        """))
 
 
 class TestModule(unittest.TestCase):
